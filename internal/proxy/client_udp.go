@@ -7,6 +7,8 @@ import (
 	"net/netip"
 	"sync/atomic"
 	"time"
+
+	"gostunnel/internal/tunnel"
 )
 
 type clientUDPKey struct {
@@ -20,6 +22,10 @@ type clientUDPEntry struct {
 	conn       *net.UDPConn
 	addr       netip.AddrPort
 	lastActive atomic.Int64
+	// Pin an active UDP flow to its tunnel session while that session stays
+	// alive, so RTT-based primary switches do not change the server-side
+	// backend UDP source port and break stateful UDP protocols (e.g. OpenVPN).
+	sess atomic.Pointer[tunnel.Session]
 }
 
 func (c *Client) serveUDP(ctx context.Context, service string, pc *net.UDPConn) {
@@ -38,32 +44,56 @@ func (c *Client) serveUDP(ctx context.Context, service string, pc *net.UDPConn) 
 			continue
 		}
 
-		sess, err := c.manager.TryActiveSession()
-		if err != nil {
+		entry, sess := c.resolveUDPSession(service, pc, addr)
+		if sess == nil {
 			c.log.Debug("drop UDP packet: no healthy tunnel path", "service", service, "client", addr)
 			continue
 		}
-		entry := c.getOrCreateUDPEntry(service, pc, addr)
 		if err := sess.SendUDPRequest(entry.id, service, buf[:n]); err != nil {
+			// If the pinned session died mid-send, fail over immediately.
+			if next, nerr := c.manager.TryActiveSession(); nerr == nil && next != sess {
+				entry.sess.Store(next)
+				if err2 := next.SendUDPRequest(entry.id, service, buf[:n]); err2 != nil {
+					c.log.Debug("send UDP frame failed", "service", service, "client", addr, "err", err2)
+				}
+				continue
+			}
 			c.log.Debug("send UDP frame failed", "service", service, "client", addr, "err", err)
 		}
 	}
 }
 
-func (c *Client) getOrCreateUDPEntry(service string, pc *net.UDPConn, addr netip.AddrPort) *clientUDPEntry {
+func (c *Client) resolveUDPSession(service string, pc *net.UDPConn, addr netip.AddrPort) (*clientUDPEntry, *tunnel.Session) {
 	key := clientUDPKey{service: service, addr: addr}
-	now := time.Now().UnixNano()
-
 	c.udpMu.RLock()
-	if e, ok := c.udpByKey[key]; ok {
-		e.lastActive.Store(now)
-		c.udpMu.RUnlock()
-		return e
+	entry := c.udpByKey[key]
+	if entry != nil {
+		// Refresh before releasing the lock so GC cannot remove a just-used entry.
+		entry.lastActive.Store(time.Now().UnixNano())
 	}
 	c.udpMu.RUnlock()
 
+	if entry != nil {
+		if sess := entry.sess.Load(); sess != nil && sess.IsAlive() {
+			return entry, sess
+		}
+	}
+	sess, err := c.manager.TryActiveSession()
+	if err != nil {
+		return nil, nil
+	}
+	if entry == nil {
+		entry = c.getOrCreateUDPEntry(service, pc, addr)
+	}
+	entry.sess.Store(sess)
+	return entry, sess
+}
+
+func (c *Client) getOrCreateUDPEntry(service string, pc *net.UDPConn, addr netip.AddrPort) *clientUDPEntry {
+	key := clientUDPKey{service: service, addr: addr}
 	c.udpMu.Lock()
 	defer c.udpMu.Unlock()
+	now := time.Now().UnixNano()
 	if e, ok := c.udpByKey[key]; ok {
 		e.lastActive.Store(now)
 		return e
@@ -90,11 +120,13 @@ func (c *Client) getOrCreateUDPEntry(service string, pc *net.UDPConn, addr netip
 func (c *Client) handleTunnelUDP(sessionID uint32, payload []byte) {
 	c.udpMu.RLock()
 	e := c.udpByID[sessionID]
+	if e != nil {
+		e.lastActive.Store(time.Now().UnixNano())
+	}
 	c.udpMu.RUnlock()
 	if e == nil || e.conn == nil {
 		return
 	}
-	e.lastActive.Store(time.Now().UnixNano())
 	if _, err := e.conn.WriteToUDPAddrPort(payload, e.addr); err != nil {
 		c.log.Debug("write local UDP response failed", "service", e.service, "client", e.addr, "err", err)
 	}

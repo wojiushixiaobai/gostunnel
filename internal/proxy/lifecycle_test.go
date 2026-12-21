@@ -146,10 +146,14 @@ func TestUDPKeyIsolation(t *testing.T) {
 func BenchmarkUDPSessionHit(b *testing.B) {
 	c := NewClient(&config.ClientConfig{Servers: []config.ClientServerConfig{{Name: "test"}}}, nil)
 	addr := netip.MustParseAddrPort("192.0.2.4:4444")
-	c.getOrCreateUDPEntry("dns", nil, addr)
+	a, peer := net.Pipe()
+	defer peer.Close()
+	sess := tunnel.NewSession(a, tunnel.SessionOptions{})
+	defer sess.Close()
+	c.getOrCreateUDPEntry("dns", nil, addr).sess.Store(sess)
 	b.ReportAllocs()
 	for b.Loop() {
-		c.getOrCreateUDPEntry("dns", nil, addr)
+		c.resolveUDPSession("dns", nil, addr)
 	}
 }
 

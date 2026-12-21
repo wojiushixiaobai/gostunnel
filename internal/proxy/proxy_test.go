@@ -841,3 +841,170 @@ func TestMultiListenerServer(t *testing.T) {
 		}
 	}
 }
+
+func TestUDPSessionPinnedAcrossPrimarySwitch(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	caFile, srvCert, srvKey, cliCert, cliKey := generateTestCerts(t)
+
+	// UDP backend that echoes back the exact source addr:port it saw from gostunnel server.
+	udpPC, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp backend: %v", err)
+	}
+	defer udpPC.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, raddr, err := udpPC.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if n > 0 {
+				_, _ = udpPC.WriteTo([]byte(raddr.String()), raddr)
+			}
+		}
+	}()
+
+	startSrv := func(listen, target string) *proxy.Server {
+		cfg := &config.ServerConfig{
+			Servers: []config.ServerListenerConfig{{
+				Name:   "main",
+				Listen: listen,
+				Services: []config.ServiceRule{
+					{Name: "ovpn", Proto: "udp", Target: target},
+				},
+			}},
+			TLS: config.TLSConfig{
+				CertFile:          srvCert,
+				KeyFile:           srvKey,
+				CAFile:            caFile,
+				RequireClientCert: true,
+				MinVersion:        "1.3",
+			},
+			HeartbeatTimeout: config.Duration(5 * time.Second),
+		}
+		cfg.ApplyDefaults()
+		s, err := proxy.NewServer(cfg, log)
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		if err := s.Start(ctx); err != nil {
+			t.Fatalf("Server.Start: %v", err)
+		}
+		return s
+	}
+
+	slowSrv := startSrv("127.0.0.1:0", udpPC.LocalAddr().String())
+	defer slowSrv.Close()
+	slowProxyAddr, stopSlow := startDelayedTCPProxy(t, slowSrv.Addr().String(), 60*time.Millisecond)
+	defer stopSlow()
+
+	fastTarget, stopFast := startTaggedUDPEchoServer(t, "fast")
+	defer stopFast()
+	// Reserve an address, then leave it offline until the first flow is established.
+	fastSrv := startSrv("127.0.0.1:0", fastTarget)
+	fastAddr := fastSrv.Addr().String()
+	fastSrv.Close()
+
+	cliCfg := &config.ClientConfig{
+		Servers: []config.ClientServerConfig{{
+			Name:       "hk01",
+			Remotes:    []string{slowProxyAddr, fastAddr},
+			Transports: []string{"tcp"},
+			Forwards: []config.ForwardRule{
+				{Name: "ovpn", Proto: "udp", Listen: "127.0.0.1:0"},
+			},
+		}},
+		TLS: config.TLSConfig{
+			CertFile:   cliCert,
+			KeyFile:    cliKey,
+			CAFile:     caFile,
+			MinVersion: "1.3",
+		},
+		HeartbeatInterval: config.Duration(150 * time.Millisecond),
+		HeartbeatTimeout:  config.Duration(1 * time.Second),
+		ReconnectMin:      config.Duration(100 * time.Millisecond),
+		ReconnectMax:      config.Duration(200 * time.Millisecond),
+		SwitchThreshold:   0.20,
+		SwitchMinDelta:    config.Duration(10 * time.Millisecond),
+	}
+	cliCfg.ApplyDefaults()
+
+	cli := proxy.NewClient(cliCfg, log)
+	if err := cli.Start(ctx); err != nil {
+		t.Fatalf("Client.Start: %v", err)
+	}
+	defer cli.Close()
+
+	waitPrimary := func(addr string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			snap := cli.Manager().Snapshot()
+			if len(snap) == 2 && snap[0].State == "primary" && snap[0].Address == addr {
+				return
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+		t.Fatalf("expected primary %s, got %+v", addr, cli.Manager().Snapshot())
+	}
+	waitPrimary(slowProxyAddr)
+
+	dialUDP := func() net.Conn {
+		t.Helper()
+		conn, err := net.DialTimeout("udp", cli.UDPAddr("ovpn").String(), 3*time.Second)
+		if err != nil {
+			t.Fatalf("dial local UDP: %v", err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		return conn
+	}
+	query := func(conn net.Conn) string {
+		t.Helper()
+		if _, err := conn.Write([]byte("ping")); err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		buf := make([]byte, 256)
+		n, err := conn.Read(buf)
+		if err != nil {
+			t.Fatalf("udp read: %v", err)
+		}
+		return string(buf[:n])
+	}
+
+	udpConn := dialUDP()
+	firstPeer := query(udpConn)
+	if _, _, err := net.SplitHostPort(firstPeer); err != nil {
+		t.Fatalf("expected slow backend source address, got %q", firstPeer)
+	}
+	fastSrv2 := startSrv(fastAddr, fastTarget)
+	defer fastSrv2.Close()
+	waitPrimary(fastAddr)
+
+	if got := query(dialUDP()); got != "fast:ping" {
+		t.Fatalf("new UDP flow missed current primary: %q", got)
+	}
+	secondPeer := query(udpConn)
+	if secondPeer != firstPeer {
+		t.Fatalf("UDP source port changed across RTT primary switch: before=%s after=%s", firstPeer, secondPeer)
+	}
+
+	// The existing flow must move to the fast backend after its tunnel closes.
+	slowSrv.Close()
+	stopSlow()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		_, _ = udpConn.Write([]byte("ping-after-failover"))
+		_ = udpConn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		buf := make([]byte, 256)
+		if n, err := udpConn.Read(buf); err == nil && string(buf[:n]) == "fast:ping-after-failover" {
+			return
+		}
+	}
+	t.Fatal("UDP flow did not fail over after pinned tunnel closed")
+}
