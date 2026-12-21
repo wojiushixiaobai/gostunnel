@@ -50,7 +50,7 @@ func TestSelectIPsPerFamily(t *testing.T) {
 }
 
 func TestResolutionFailureSchedulesRetry(t *testing.T) {
-	m := NewManager(&config.ClientConfig{Remotes: []string{"invalid host:443"}}, nil, nil)
+	m := NewManager(&config.ClientEndpointConfig{Remotes: []string{"invalid host:443"}}, nil, nil)
 	m.ctx = t.Context()
 	for i := 0; i < 2; i++ {
 		if err := m.refreshCandidates(); err == nil {
@@ -75,7 +75,7 @@ func testPath(t *testing.T, raw string, rtt time.Duration) *pathEntry {
 func TestPartialResolutionKeepsOnlyFailedRemoteAndCurrentAddresses(t *testing.T) {
 	const bad = "invalid host:443"
 	const good = "127.0.0.1:443"
-	m := NewManager(&config.ClientConfig{Remotes: []string{bad, good}, Transports: []string{"tcp"}}, nil, nil)
+	m := NewManager(&config.ClientEndpointConfig{Remotes: []string{bad, good}, Transports: []string{"tcp"}}, nil, nil)
 	m.ctx = t.Context()
 	keep := testPath(t, bad, time.Millisecond)
 	stale := testPath(t, good, time.Millisecond)
@@ -95,7 +95,7 @@ func TestPartialResolutionKeepsOnlyFailedRemoteAndCurrentAddresses(t *testing.T)
 }
 
 func TestSwitchOnlyOnConsecutiveStandbySamples(t *testing.T) {
-	m := NewManager(&config.ClientConfig{SwitchThreshold: 0.2, SwitchMinDelta: config.Duration(time.Millisecond)}, nil, nil)
+	m := NewManager(&config.ClientEndpointConfig{SwitchThreshold: 0.2, SwitchMinDelta: config.Duration(time.Millisecond)}, nil, nil)
 	primary := testPath(t, "primary", 100*time.Millisecond)
 	a := testPath(t, "a", 40*time.Millisecond)
 	b := testPath(t, "b", 50*time.Millisecond)
@@ -116,5 +116,26 @@ func TestSwitchOnlyOnConsecutiveStandbySamples(t *testing.T) {
 	m.reevaluateLocked(a.session)
 	if m.primary != a {
 		t.Fatal("did not promote after two consecutive samples")
+	}
+}
+
+func TestStartDoesNotWaitForInitialResolution(t *testing.T) {
+	m := NewManager(&config.ClientEndpointConfig{}, nil, nil)
+	// Block refreshCandidates before it can perform a real lookup.
+	m.mu.Lock()
+	started := make(chan error, 1)
+	go func() { started <- m.Start(t.Context()) }()
+	select {
+	case err := <-started:
+		m.mu.Unlock()
+		m.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		m.mu.Unlock()
+		<-started
+		m.Close()
+		t.Fatal("Start blocked on initial resolution")
 	}
 }

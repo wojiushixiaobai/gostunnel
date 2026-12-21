@@ -1,11 +1,5 @@
 {
   "mode": "server",
-  "listen": "8443",
-  "services": [
-    { "name": "ssh", "proto": "tcp", "target": "127.0.0.1:22" },
-    { "name": "web", "proto": "tcp", "target": "127.0.0.1:8080" },
-    { "name": "dns", "proto": "udp", "target": "127.0.0.1:53" }
-  ],
   "tls": {
     "cert_file": "certs/server.crt",
     "key_file": "certs/server.key",
@@ -13,6 +7,24 @@
     "require_client_cert": true,
     "min_version": "1.3"
   },
+  "servers": [
+    {
+      "name": "main",
+      "listen": "8443",
+      "services": [
+        { "name": "ssh", "proto": "tcp", "target": "127.0.0.1:22" },
+        { "name": "web", "proto": "tcp", "target": "127.0.0.1:8080" },
+        { "name": "dns", "proto": "udp", "target": "127.0.0.1:53" }
+      ]
+    },
+    {
+      "name": "alt",
+      "listen": "9443",
+      "services": [
+        { "name": "ssh", "proto": "tcp", "target": "127.0.0.1:22" }
+      ]
+    }
+  ],
   "heartbeat_timeout": "30s",
   "dial_timeout": "5s",
   "udp_timeout": "60s",

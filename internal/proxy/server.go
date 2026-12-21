@@ -21,13 +21,16 @@ import (
 
 // Server accepts encrypted TCP (TLS 1.3) and UDP (QUIC / TLS 1.3) tunnel
 // sessions and routes multiplexed TCP streams and UDP datagrams by service name
-// to configured backend targets.
+// to configured backend targets. When multiple servers are configured, Server
+// coordinates an isolated child Server per listener.
 type Server struct {
-	cfg         *config.ServerConfig
+	name        string
+	cfg         *config.ServerEndpointConfig
 	tlsCfg      *tls.Config
 	log         *slog.Logger
 	tcpServices map[string]string
 	udpServices map[string]string
+	peers       []*Server // non-empty only when managing multiple server listeners
 
 	tcpLn   net.Listener
 	udpConn *net.UDPConn
@@ -41,11 +44,32 @@ type Server struct {
 	wg     sync.WaitGroup
 }
 
-// NewServer creates a new dual-transport (TCP-TLS + UDP-QUIC) multi-service Server.
+// NewServer creates a new dual-transport (TCP-TLS + UDP-QUIC) multi-listener Server.
 func NewServer(cfg *config.ServerConfig, log *slog.Logger) (*Server, error) {
 	if log == nil {
 		log = slog.Default()
 	}
+	if len(cfg.Servers) == 0 {
+		return nil, errors.New("at least one server must be configured in servers")
+	}
+	if len(cfg.Servers) > 1 {
+		peers := make([]*Server, len(cfg.Servers))
+		for i, srv := range cfg.Servers {
+			peer, err := newSingleServer(cfg.EffectiveServerConfig(i), log.With("server", srv.Name))
+			if err != nil {
+				return nil, fmt.Errorf("init server %q: %w", srv.Name, err)
+			}
+			peers[i] = peer
+		}
+		return &Server{
+			log:   log,
+			peers: peers,
+		}, nil
+	}
+	return newSingleServer(cfg.EffectiveServerConfig(0), log)
+}
+
+func newSingleServer(cfg *config.ServerEndpointConfig, log *slog.Logger) (*Server, error) {
 	tlsCfg, err := crypto.BuildServerTLSConfig(cfg.TLS)
 	if err != nil {
 		return nil, err
@@ -63,6 +87,7 @@ func NewServer(cfg *config.ServerConfig, log *slog.Logger) (*Server, error) {
 	}
 
 	return &Server{
+		name:        cfg.Name,
 		cfg:         cfg,
 		tlsCfg:      tlsCfg,
 		log:         log,
@@ -72,16 +97,47 @@ func NewServer(cfg *config.ServerConfig, log *slog.Logger) (*Server, error) {
 	}, nil
 }
 
-// Addr returns the bound TCP/UDP tunnel listener address.
+// Addr returns the bound TCP/UDP tunnel listener address (first listener in multi-server mode).
 func (s *Server) Addr() net.Addr {
+	if len(s.peers) > 0 {
+		return s.peers[0].Addr()
+	}
 	if s.tcpLn == nil {
 		return nil
 	}
 	return s.tcpLn.Addr()
 }
 
-// Start begins listening on both TCP (TLS 1.3) and UDP (QUIC / TLS 1.3) on the configured port.
+// ServerAddr returns the bound listener address for the named server.
+func (s *Server) ServerAddr(name string) net.Addr {
+	if len(s.peers) > 0 {
+		for _, p := range s.peers {
+			if p.name == name {
+				return p.Addr()
+			}
+		}
+		return nil
+	}
+	if s.name == name || name == "" {
+		return s.Addr()
+	}
+	return nil
+}
+
+// Start begins listening on both TCP (TLS 1.3) and UDP (QUIC / TLS 1.3) for all configured listeners.
 func (s *Server) Start(parentCtx context.Context) error {
+	if len(s.peers) > 0 {
+		for i, p := range s.peers {
+			if err := p.Start(parentCtx); err != nil {
+				for j := i - 1; j >= 0; j-- {
+					s.peers[j].Close()
+				}
+				return fmt.Errorf("start server %q: %w", p.name, err)
+			}
+		}
+		return nil
+	}
+
 	ctx, cancel := context.WithCancel(parentCtx)
 	s.cancel = cancel
 
@@ -146,6 +202,12 @@ func (s *Server) Start(parentCtx context.Context) error {
 
 // Close stops accepting new connections and closes all active tunnel sessions.
 func (s *Server) Close() {
+	if len(s.peers) > 0 {
+		for _, p := range s.peers {
+			p.Close()
+		}
+		return
+	}
 	if s.cancel != nil {
 		s.cancel()
 	}

@@ -100,7 +100,7 @@ func TestOneWayUDPActivity(t *testing.T) {
 }
 
 func TestUDPWrapAndServiceBinding(t *testing.T) {
-	c := NewClient(&config.ClientConfig{}, nil)
+	c := NewClient(&config.ClientConfig{Servers: []config.ClientServerConfig{{Name: "test"}}}, nil)
 	a := c.getOrCreateUDPEntry("a", nil, netip.MustParseAddrPort("127.0.0.1:1"))
 	c.nextUDPID = ^uint32(0)
 	b := c.getOrCreateUDPEntry("b", nil, netip.MustParseAddrPort("127.0.0.1:2"))
@@ -132,7 +132,7 @@ func TestUDPWrapAndServiceBinding(t *testing.T) {
 }
 
 func TestUDPKeyIsolation(t *testing.T) {
-	c := NewClient(&config.ClientConfig{}, nil)
+	c := NewClient(&config.ClientConfig{Servers: []config.ClientServerConfig{{Name: "test"}}}, nil)
 	addr := netip.MustParseAddrPort("[fe80::1%eth0]:1234")
 	a := c.getOrCreateUDPEntry("a", nil, addr)
 	if c.getOrCreateUDPEntry("a", nil, addr) != a {
@@ -144,11 +144,44 @@ func TestUDPKeyIsolation(t *testing.T) {
 }
 
 func BenchmarkUDPSessionHit(b *testing.B) {
-	c := NewClient(&config.ClientConfig{}, nil)
+	c := NewClient(&config.ClientConfig{Servers: []config.ClientServerConfig{{Name: "test"}}}, nil)
 	addr := netip.MustParseAddrPort("192.0.2.4:4444")
 	c.getOrCreateUDPEntry("dns", nil, addr)
 	b.ReportAllocs()
 	for b.Loop() {
 		c.getOrCreateUDPEntry("dns", nil, addr)
 	}
+}
+
+func TestClientBindRollback(t *testing.T) {
+	if err := NewClient(&config.ClientConfig{}, nil).Start(t.Context()); err == nil {
+		t.Fatal("empty server list accepted")
+	}
+	busy, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	cfg := &config.ClientConfig{Servers: []config.ClientServerConfig{
+		{Name: "first", Remotes: []string{"localhost:8443"}, Forwards: []config.ForwardRule{{Name: "app", Proto: "tcp", Listen: "127.0.0.1:0"}}},
+		{Name: "second", Remotes: []string{"localhost:9443"}, Forwards: []config.ForwardRule{{Name: "app", Proto: "tcp", Listen: busy.Addr().String()}}},
+	}}
+	cfg.ApplyDefaults()
+	c := NewClient(cfg, nil)
+	defer c.Close()
+	if err := c.Start(t.Context()); err == nil {
+		t.Fatal("expected bind failure")
+	}
+	if c.peers[0].cancel != nil {
+		t.Fatal("started forwarding before all listeners bound")
+	}
+	addr := c.ServerTCPAddr("first", "app")
+	if addr == nil {
+		t.Fatal("first server did not bind")
+	}
+	rebound, err := net.Listen("tcp4", addr.String())
+	if err != nil {
+		t.Fatalf("first listener not released: %v", err)
+	}
+	rebound.Close()
 }

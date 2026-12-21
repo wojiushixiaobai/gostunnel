@@ -108,11 +108,13 @@ func detectConfigMode(path string) (string, error) {
 		return "", err
 	}
 	var probe struct {
-		Mode     string          `json:"mode"`
-		Listen   string          `json:"listen"`
-		Services json.RawMessage `json:"services"`
-		Remotes  json.RawMessage `json:"remotes"`
-		Forwards json.RawMessage `json:"forwards"`
+		Mode    string `json:"mode"`
+		Servers []struct {
+			Listen   string          `json:"listen"`
+			Services json.RawMessage `json:"services"`
+			Remotes  json.RawMessage `json:"remotes"`
+			Forwards json.RawMessage `json:"forwards"`
+		} `json:"servers"`
 	}
 	if err := json.Unmarshal(data, &probe); err != nil {
 		return "", fmt.Errorf("parse config %q: %w", path, err)
@@ -123,11 +125,14 @@ func detectConfigMode(path string) (string, error) {
 	case "client":
 		return "client", nil
 	case "":
-		if len(probe.Remotes) > 0 || len(probe.Forwards) > 0 {
-			return "client", nil
-		}
-		if probe.Listen != "" || len(probe.Services) > 0 {
-			return "server", nil
+		if len(probe.Servers) > 0 {
+			first := probe.Servers[0]
+			if len(first.Remotes) > 0 || len(first.Forwards) > 0 {
+				return "client", nil
+			}
+			if first.Listen != "" || len(first.Services) > 0 {
+				return "server", nil
+			}
 		}
 		return "", fmt.Errorf("cannot determine mode from %q: set \"mode\" to \"server\" or \"client\"", path)
 	default:

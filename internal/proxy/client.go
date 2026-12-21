@@ -13,11 +13,15 @@ import (
 )
 
 // Client listens on one or more local TCP/UDP ports and forwards traffic over
-// the fastest healthy encrypted TLS tunnel managed by multipath.Manager.
+// the fastest healthy encrypted TLS/QUIC tunnel managed by multipath.Manager.
+// When multiple servers are configured, Client coordinates an isolated child
+// Client per server so each server has independent multipath selection and UDP IDs.
 type Client struct {
-	cfg     *config.ClientConfig
+	name    string
+	cfg     *config.ClientEndpointConfig
 	log     *slog.Logger
 	manager *multipath.Manager
+	peers   []*Client // non-empty only when managing multiple servers
 
 	tcpLns   map[string]net.Listener
 	udpConns map[string]*net.UDPConn
@@ -31,12 +35,31 @@ type Client struct {
 	wg     sync.WaitGroup
 }
 
-// NewClient creates a new multi-port Client instance.
+// NewClient creates a new multi-port, multi-server Client instance.
 func NewClient(cfg *config.ClientConfig, log *slog.Logger) *Client {
 	if log == nil {
 		log = slog.Default()
 	}
+	if len(cfg.Servers) > 1 {
+		peers := make([]*Client, len(cfg.Servers))
+		for i, srv := range cfg.Servers {
+			effCfg := cfg.EffectiveServerConfig(i)
+			peers[i] = newSingleClient(effCfg, log.With("server", srv.Name))
+		}
+		return &Client{
+			log:   log,
+			peers: peers,
+		}
+	}
+	if len(cfg.Servers) == 1 {
+		return newSingleClient(cfg.EffectiveServerConfig(0), log)
+	}
+	return &Client{log: log} // Start reports an empty server list.
+}
+
+func newSingleClient(cfg *config.ClientEndpointConfig, log *slog.Logger) *Client {
 	c := &Client{
+		name:     cfg.Name,
 		cfg:      cfg,
 		log:      log,
 		tcpLns:   make(map[string]net.Listener),
@@ -48,13 +71,44 @@ func NewClient(cfg *config.ClientConfig, log *slog.Logger) *Client {
 	return c
 }
 
-// Manager exposes the underlying multipath manager.
+// Manager exposes the underlying multipath manager (first server in multi-server mode).
 func (c *Client) Manager() *multipath.Manager {
+	if len(c.peers) > 0 {
+		return c.peers[0].manager
+	}
 	return c.manager
+}
+
+func (c *Client) peer(server string) *Client {
+	if len(c.peers) == 0 && (c.name == server || server == "") {
+		return c
+	}
+	for _, p := range c.peers {
+		if p.name == server {
+			return p
+		}
+	}
+	return nil
+}
+
+// ServerManager returns the multipath manager for the named server.
+func (c *Client) ServerManager(server string) *multipath.Manager {
+	if p := c.peer(server); p != nil {
+		return p.manager
+	}
+	return nil
 }
 
 // TCPAddr returns the bound local TCP listen address for the named service.
 func (c *Client) TCPAddr(service string) net.Addr {
+	if len(c.peers) > 0 {
+		for _, p := range c.peers {
+			if addr := p.TCPAddr(service); addr != nil {
+				return addr
+			}
+		}
+		return nil
+	}
 	ln := c.tcpLns[service]
 	if ln == nil {
 		return nil
@@ -62,8 +116,24 @@ func (c *Client) TCPAddr(service string) net.Addr {
 	return ln.Addr()
 }
 
+// ServerTCPAddr returns the bound local TCP listen address for server/service.
+func (c *Client) ServerTCPAddr(server, service string) net.Addr {
+	if p := c.peer(server); p != nil {
+		return p.TCPAddr(service)
+	}
+	return nil
+}
+
 // UDPAddr returns the bound local UDP listen address for the named service.
 func (c *Client) UDPAddr(service string) net.Addr {
+	if len(c.peers) > 0 {
+		for _, p := range c.peers {
+			if addr := p.UDPAddr(service); addr != nil {
+				return addr
+			}
+		}
+		return nil
+	}
 	pc := c.udpConns[service]
 	if pc == nil {
 		return nil
@@ -71,19 +141,48 @@ func (c *Client) UDPAddr(service string) net.Addr {
 	return pc.LocalAddr()
 }
 
-// Start binds all configured local TCP/UDP listeners and starts the multipath tunnel manager.
-func (c *Client) Start(parentCtx context.Context) error {
-	ctx, cancel := context.WithCancel(parentCtx)
-	c.cancel = cancel
+// ServerUDPAddr returns the bound local UDP listen address for server/service.
+func (c *Client) ServerUDPAddr(server, service string) net.Addr {
+	if p := c.peer(server); p != nil {
+		return p.UDPAddr(service)
+	}
+	return nil
+}
 
+// Start binds all configured local TCP/UDP listeners and starts the multipath tunnel manager(s).
+func (c *Client) Start(parentCtx context.Context) error {
+	peers := c.peers
+	if len(peers) == 0 {
+		if c.cfg == nil {
+			return errors.New("at least one server must be configured in servers")
+		}
+		peers = []*Client{c}
+	}
+	// Bind every forward before starting any DNS lookup or accepting traffic.
+	for i, p := range peers {
+		if err := p.bindListeners(); err != nil {
+			for _, bound := range peers[:i+1] {
+				bound.closeListeners()
+			}
+			return fmt.Errorf("bind server %q: %w", p.name, err)
+		}
+	}
+	for _, p := range peers {
+		if err := p.startForwarding(parentCtx); err != nil {
+			c.Close()
+			return fmt.Errorf("start server %q: %w", p.name, err)
+		}
+	}
+	return nil
+}
+
+func (c *Client) bindListeners() error {
 	for _, rule := range c.cfg.Forwards {
 		addr := config.NormalizeListenAddr(rule.Listen)
 		switch rule.Proto {
 		case "tcp":
 			ln, err := net.Listen(config.ListenNetwork("tcp", addr), addr)
 			if err != nil {
-				c.closeListeners()
-				cancel()
 				return fmt.Errorf("listen tcp [%s] %s: %w", rule.Name, rule.Listen, err)
 			}
 			c.tcpLns[rule.Name] = ln
@@ -93,14 +192,10 @@ func (c *Client) Start(parentCtx context.Context) error {
 			network := config.ListenNetwork("udp", addr)
 			local, err := net.ResolveUDPAddr(network, addr)
 			if err != nil {
-				c.closeListeners()
-				cancel()
 				return fmt.Errorf("resolve udp [%s] %s: %w", rule.Name, rule.Listen, err)
 			}
 			pc, err := net.ListenUDP(network, local)
 			if err != nil {
-				c.closeListeners()
-				cancel()
 				return fmt.Errorf("listen udp [%s] %s: %w", rule.Name, rule.Listen, err)
 			}
 			c.udpConns[rule.Name] = pc
@@ -108,8 +203,13 @@ func (c *Client) Start(parentCtx context.Context) error {
 		}
 	}
 
+	return nil
+}
+
+func (c *Client) startForwarding(parentCtx context.Context) error {
+	ctx, cancel := context.WithCancel(parentCtx)
+	c.cancel = cancel
 	if err := c.manager.Start(ctx); err != nil {
-		c.Close()
 		return err
 	}
 
@@ -140,11 +240,19 @@ func (c *Client) closeListeners() {
 
 // Close shuts down all local listeners and all tunnel connections.
 func (c *Client) Close() {
+	if len(c.peers) > 0 {
+		for _, p := range c.peers {
+			p.Close()
+		}
+		return
+	}
 	if c.cancel != nil {
 		c.cancel()
 	}
 	c.closeListeners()
-	c.manager.Close()
+	if c.manager != nil {
+		c.manager.Close()
+	}
 	c.wg.Wait()
 }
 

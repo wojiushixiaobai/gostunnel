@@ -1,6 +1,7 @@
 package config
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -102,6 +103,39 @@ type TLSConfig struct {
 	MinVersion         string `json:"min_version"` // "1.2" or "1.3" (default "1.3")
 }
 
+// TLSOverride inherits empty strings and omitted booleans from the shared TLS config.
+type TLSOverride struct {
+	CertFile           string `json:"cert_file,omitempty"`
+	KeyFile            string `json:"key_file,omitempty"`
+	CAFile             string `json:"ca_file,omitempty"`
+	ServerName         string `json:"server_name,omitempty"`
+	MinVersion         string `json:"min_version,omitempty"`
+	VerifyHostname     *bool  `json:"verify_hostname,omitempty"`
+	RequireClientCert  *bool  `json:"require_client_cert,omitempty"`
+	InsecureSkipVerify *bool  `json:"insecure_skip_verify,omitempty"`
+}
+
+func (base TLSConfig) withOverride(local *TLSOverride) TLSConfig {
+	if local == nil {
+		return base
+	}
+	base.CertFile = cmp.Or(local.CertFile, base.CertFile)
+	base.KeyFile = cmp.Or(local.KeyFile, base.KeyFile)
+	base.CAFile = cmp.Or(local.CAFile, base.CAFile)
+	base.ServerName = cmp.Or(local.ServerName, base.ServerName)
+	base.MinVersion = cmp.Or(local.MinVersion, base.MinVersion)
+	if local.VerifyHostname != nil {
+		base.VerifyHostname = *local.VerifyHostname
+	}
+	if local.RequireClientCert != nil {
+		base.RequireClientCert = *local.RequireClientCert
+	}
+	if local.InsecureSkipVerify != nil {
+		base.InsecureSkipVerify = *local.InsecureSkipVerify
+	}
+	return base
+}
+
 // ForwardRule defines a local port listener on the client mapped to a named server service.
 type ForwardRule struct {
 	Name   string `json:"name"`   // service name matching server's services[].name
@@ -116,59 +150,83 @@ type ServiceRule struct {
 	Target string `json:"target"` // backend address, e.g. "127.0.0.1:22"
 }
 
+// ClientServerConfig defines a single remote server group and its local forwards.
+type ClientServerConfig struct {
+	Name            string        `json:"name,omitempty"`
+	Remotes         []string      `json:"remotes"`
+	Forwards        []ForwardRule `json:"forwards"`
+	Transports      []string      `json:"transports,omitempty"`
+	MaxIPsPerFamily int           `json:"max_ips_per_family,omitempty"`
+	TLS             *TLSOverride  `json:"tls,omitempty"`
+}
+
+// ClientEndpointConfig is the resolved configuration for a single server group.
+type ClientEndpointConfig struct {
+	Name              string
+	Remotes           []string
+	Forwards          []ForwardRule
+	Transports        []string
+	MaxIPsPerFamily   int
+	TLS               TLSConfig
+	HeartbeatInterval Duration
+	HeartbeatTimeout  Duration
+	ReconnectMin      Duration
+	ReconnectMax      Duration
+	DialTimeout       Duration
+	UDPTimeout        Duration
+	SwitchThreshold   float64
+	SwitchMinDelta    Duration
+}
+
 // ClientConfig configures the gostunnel client.
 type ClientConfig struct {
-	Forwards []ForwardRule `json:"forwards"`
-	// Optional single-port shorthand fields (auto-converted to Forwards if Forwards is empty).
-	ListenTCP string `json:"listen_tcp,omitempty"`
-	ListenUDP string `json:"listen_udp,omitempty"`
+	Servers           []ClientServerConfig `json:"servers"`
+	Transports        []string             `json:"transports,omitempty"`         // default ["tcp", "udp"]
+	MaxIPsPerFamily   int                  `json:"max_ips_per_family,omitempty"` // max resolved IPs per family (IPv4/IPv6) per domain, default 2
+	TLS               TLSConfig            `json:"tls"`
+	HeartbeatInterval Duration             `json:"heartbeat_interval"`
+	HeartbeatTimeout  Duration             `json:"heartbeat_timeout"`
+	ReconnectMin      Duration             `json:"reconnect_min"`
+	ReconnectMax      Duration             `json:"reconnect_max"`
+	DialTimeout       Duration             `json:"dial_timeout"`
+	UDPTimeout        Duration             `json:"udp_timeout"`
+	SwitchThreshold   float64              `json:"switch_threshold"`
+	SwitchMinDelta    Duration             `json:"switch_min_delta"`
+	LogLevel          string               `json:"log_level"`
+	LogFile           string               `json:"log_file,omitempty"`
+}
 
-	Remotes           []string  `json:"remotes"`
-	Transports        []string  `json:"transports,omitempty"`         // default ["tcp", "udp"]
-	MaxIPsPerFamily   int       `json:"max_ips_per_family,omitempty"` // max resolved IPs per family (IPv4/IPv6) per domain, default 2
-	TLS               TLSConfig `json:"tls"`
-	HeartbeatInterval Duration  `json:"heartbeat_interval"`
-	HeartbeatTimeout  Duration  `json:"heartbeat_timeout"`
-	ReconnectMin      Duration  `json:"reconnect_min"`
-	ReconnectMax      Duration  `json:"reconnect_max"`
-	DialTimeout       Duration  `json:"dial_timeout"`
-	UDPTimeout        Duration  `json:"udp_timeout"`
-	SwitchThreshold   float64   `json:"switch_threshold"`
-	SwitchMinDelta    Duration  `json:"switch_min_delta"`
-	LogLevel          string    `json:"log_level"`
-	LogFile           string    `json:"log_file,omitempty"`
+// ServerListenerConfig defines a single server tunnel listener and its allowed backend services.
+type ServerListenerConfig struct {
+	Name     string        `json:"name,omitempty"`
+	Listen   string        `json:"listen"`
+	Services []ServiceRule `json:"services"`
+	TLS      *TLSOverride  `json:"tls,omitempty"`
+}
+
+// ServerEndpointConfig is the resolved configuration for a single server listener.
+type ServerEndpointConfig struct {
+	Name             string
+	Listen           string
+	Services         []ServiceRule
+	TLS              TLSConfig
+	HeartbeatTimeout Duration
+	DialTimeout      Duration
+	UDPTimeout       Duration
 }
 
 // ServerConfig configures the gostunnel server.
 type ServerConfig struct {
-	Listen   string        `json:"listen"`
-	Services []ServiceRule `json:"services"`
-	// Optional single-port shorthand fields (auto-converted to Services if Services is empty).
-	TargetTCP string `json:"target_tcp,omitempty"`
-	TargetUDP string `json:"target_udp,omitempty"`
-
-	TLS              TLSConfig `json:"tls"`
-	HeartbeatTimeout Duration  `json:"heartbeat_timeout"`
-	DialTimeout      Duration  `json:"dial_timeout"`
-	UDPTimeout       Duration  `json:"udp_timeout"`
-	LogLevel         string    `json:"log_level"`
-	LogFile          string    `json:"log_file,omitempty"`
+	Servers          []ServerListenerConfig `json:"servers"`
+	TLS              TLSConfig              `json:"tls"`
+	HeartbeatTimeout Duration               `json:"heartbeat_timeout"`
+	DialTimeout      Duration               `json:"dial_timeout"`
+	UDPTimeout       Duration               `json:"udp_timeout"`
+	LogLevel         string                 `json:"log_level"`
+	LogFile          string                 `json:"log_file,omitempty"`
 }
 
 func (c *ClientConfig) ApplyDefaults() {
-	if len(c.Forwards) == 0 {
-		if c.ListenTCP != "" {
-			c.Forwards = append(c.Forwards, ForwardRule{Name: "default", Proto: "tcp", Listen: c.ListenTCP})
-		}
-		if c.ListenUDP != "" {
-			c.Forwards = append(c.Forwards, ForwardRule{Name: "default", Proto: "udp", Listen: c.ListenUDP})
-		}
-	}
-	for i := range c.Forwards {
-		c.Forwards[i].Proto = strings.ToLower(strings.TrimSpace(c.Forwards[i].Proto))
-		c.Forwards[i].Name = strings.TrimSpace(c.Forwards[i].Name)
-		c.Forwards[i].Listen = NormalizeListenAddr(c.Forwards[i].Listen)
-	}
 	if len(c.Transports) == 0 {
 		c.Transports = []string{"tcp", "udp"}
 	} else {
@@ -209,40 +267,108 @@ func (c *ClientConfig) ApplyDefaults() {
 	if c.LogLevel == "" {
 		c.LogLevel = "info"
 	}
+
+	for i := range c.Servers {
+		srv := &c.Servers[i]
+		srv.Name = strings.TrimSpace(srv.Name)
+		if srv.Name == "" {
+			srv.Name = fmt.Sprintf("server-%d", i+1)
+		}
+		for j := range srv.Forwards {
+			srv.Forwards[j].Proto = strings.ToLower(strings.TrimSpace(srv.Forwards[j].Proto))
+			srv.Forwards[j].Name = strings.TrimSpace(srv.Forwards[j].Name)
+			srv.Forwards[j].Listen = NormalizeListenAddr(srv.Forwards[j].Listen)
+		}
+		if len(srv.Transports) == 0 {
+			srv.Transports = append([]string(nil), c.Transports...)
+		} else {
+			for j := range srv.Transports {
+				srv.Transports[j] = strings.ToLower(strings.TrimSpace(srv.Transports[j]))
+			}
+		}
+		if srv.MaxIPsPerFamily <= 0 {
+			srv.MaxIPsPerFamily = c.MaxIPsPerFamily
+		}
+	}
+}
+
+// EffectiveServerConfig materializes a standalone ClientEndpointConfig for server index i
+// by merging shared defaults with server-specific overrides.
+func (c *ClientConfig) EffectiveServerConfig(i int) *ClientEndpointConfig {
+	srv := c.Servers[i]
+	return &ClientEndpointConfig{
+		Name:              srv.Name,
+		Forwards:          srv.Forwards,
+		Remotes:           srv.Remotes,
+		Transports:        srv.Transports,
+		MaxIPsPerFamily:   srv.MaxIPsPerFamily,
+		TLS:               c.TLS.withOverride(srv.TLS),
+		HeartbeatInterval: c.HeartbeatInterval,
+		HeartbeatTimeout:  c.HeartbeatTimeout,
+		ReconnectMin:      c.ReconnectMin,
+		ReconnectMax:      c.ReconnectMax,
+		DialTimeout:       c.DialTimeout,
+		UDPTimeout:        c.UDPTimeout,
+		SwitchThreshold:   c.SwitchThreshold,
+		SwitchMinDelta:    c.SwitchMinDelta,
+	}
 }
 
 func (c *ClientConfig) Validate() error {
-	if len(c.Forwards) == 0 {
-		return errors.New("at least one forward rule must be specified in forwards")
+	if len(c.Servers) == 0 {
+		return errors.New("at least one server must be configured in servers")
 	}
-	seen := make(map[string]bool, len(c.Forwards))
-	for i, f := range c.Forwards {
-		if f.Name == "" || len(f.Name) > 255 {
-			return fmt.Errorf("forwards[%d]: name must be 1..255 bytes", i)
+	seenServers := make(map[string]bool, len(c.Servers))
+	seenListens := make(listenSet)
+
+	for si, srv := range c.Servers {
+		if srv.Name == "" {
+			return fmt.Errorf("servers[%d]: name must not be empty", si)
 		}
-		if f.Proto != "tcp" && f.Proto != "udp" {
-			return fmt.Errorf("forwards[%d] (%s): proto must be \"tcp\" or \"udp\", got %q", i, f.Name, f.Proto)
+		if seenServers[srv.Name] {
+			return fmt.Errorf("servers[%d]: duplicate server name %q", si, srv.Name)
 		}
-		if f.Listen == "" {
-			return fmt.Errorf("forwards[%d] (%s): listen address must be specified", i, f.Name)
+		seenServers[srv.Name] = true
+
+		if len(srv.Remotes) == 0 {
+			return fmt.Errorf("servers[%d] (%s): remotes must contain at least one server address", si, srv.Name)
 		}
-		if err := ValidateListenAddr(f.Listen); err != nil {
-			return fmt.Errorf("forwards[%d] (%s): %w", i, f.Name, err)
+		for ri, remote := range srv.Remotes {
+			if err := validateRemote(remote); err != nil {
+				return fmt.Errorf("servers[%d] (%s) remotes[%d]: %w", si, srv.Name, ri, err)
+			}
 		}
-		key := f.Proto + "|" + f.Name
-		if seen[key] {
-			return fmt.Errorf("forwards[%d]: duplicate forward rule for %s/%s", i, f.Proto, f.Name)
+		if len(srv.Forwards) == 0 {
+			return fmt.Errorf("servers[%d] (%s): at least one forward rule must be specified", si, srv.Name)
 		}
-		seen[key] = true
+		for _, tr := range srv.Transports {
+			if tr != "tcp" && tr != "udp" {
+				return fmt.Errorf("servers[%d] (%s): unsupported transport %q (expected \"tcp\" or \"udp\")", si, srv.Name, tr)
+			}
+		}
+
+		seenForwards := make(map[string]bool, len(srv.Forwards))
+		for fi, f := range srv.Forwards {
+			if f.Name == "" || len(f.Name) > 255 {
+				return fmt.Errorf("servers[%d] (%s) forwards[%d]: name must be 1..255 bytes", si, srv.Name, fi)
+			}
+			if f.Proto != "tcp" && f.Proto != "udp" {
+				return fmt.Errorf("servers[%d] (%s) forwards[%d] (%s): proto must be \"tcp\" or \"udp\", got %q", si, srv.Name, fi, f.Name, f.Proto)
+			}
+			if f.Listen == "" {
+				return fmt.Errorf("servers[%d] (%s) forwards[%d] (%s): listen address must be specified", si, srv.Name, fi, f.Name)
+			}
+			if err := seenListens.add(f.Proto, f.Listen, srv.Name+"/"+f.Name); err != nil {
+				return fmt.Errorf("servers[%d] (%s) forwards[%d] (%s): %w", si, srv.Name, fi, f.Name, err)
+			}
+			fkey := f.Proto + "|" + f.Name
+			if seenForwards[fkey] {
+				return fmt.Errorf("servers[%d] (%s) forwards[%d]: duplicate forward rule for %s/%s", si, srv.Name, fi, f.Proto, f.Name)
+			}
+			seenForwards[fkey] = true
+		}
 	}
-	if len(c.Remotes) == 0 {
-		return errors.New("remotes must contain at least one server address")
-	}
-	for _, tr := range c.Transports {
-		if tr != "tcp" && tr != "udp" {
-			return fmt.Errorf("unsupported transport %q (expected \"tcp\" or \"udp\")", tr)
-		}
-	}
+
 	if c.ReconnectMin <= 0 || c.ReconnectMax < c.ReconnectMin {
 		return errors.New("reconnect_min must be positive and no greater than reconnect_max")
 	}
@@ -272,19 +398,6 @@ func validateTimeouts(dial, udp Duration) error {
 }
 
 func (c *ServerConfig) ApplyDefaults() {
-	c.Listen = NormalizeListenAddr(c.Listen)
-	if len(c.Services) == 0 {
-		if c.TargetTCP != "" {
-			c.Services = append(c.Services, ServiceRule{Name: "default", Proto: "tcp", Target: c.TargetTCP})
-		}
-		if c.TargetUDP != "" {
-			c.Services = append(c.Services, ServiceRule{Name: "default", Proto: "udp", Target: c.TargetUDP})
-		}
-	}
-	for i := range c.Services {
-		c.Services[i].Proto = strings.ToLower(strings.TrimSpace(c.Services[i].Proto))
-		c.Services[i].Name = strings.TrimSpace(c.Services[i].Name)
-	}
 	if c.HeartbeatTimeout == 0 {
 		c.HeartbeatTimeout = Duration(30 * time.Second)
 	}
@@ -300,41 +413,89 @@ func (c *ServerConfig) ApplyDefaults() {
 	if c.LogLevel == "" {
 		c.LogLevel = "info"
 	}
+
+	for i := range c.Servers {
+		srv := &c.Servers[i]
+		srv.Name = strings.TrimSpace(srv.Name)
+		if srv.Name == "" {
+			srv.Name = fmt.Sprintf("server-%d", i+1)
+		}
+		srv.Listen = NormalizeListenAddr(srv.Listen)
+		for j := range srv.Services {
+			srv.Services[j].Proto = strings.ToLower(strings.TrimSpace(srv.Services[j].Proto))
+			srv.Services[j].Name = strings.TrimSpace(srv.Services[j].Name)
+		}
+	}
+}
+
+// EffectiveServerConfig materializes a standalone ServerEndpointConfig for server index i
+// by merging shared defaults with listener-specific overrides.
+func (c *ServerConfig) EffectiveServerConfig(i int) *ServerEndpointConfig {
+	srv := c.Servers[i]
+	return &ServerEndpointConfig{
+		Name:             srv.Name,
+		Listen:           srv.Listen,
+		Services:         srv.Services,
+		TLS:              c.TLS.withOverride(srv.TLS),
+		HeartbeatTimeout: c.HeartbeatTimeout,
+		DialTimeout:      c.DialTimeout,
+		UDPTimeout:       c.UDPTimeout,
+	}
 }
 
 func (c *ServerConfig) Validate() error {
-	if c.Listen == "" {
-		return errors.New("listen address must be specified")
+	if len(c.Servers) == 0 {
+		return errors.New("at least one server must be configured in servers")
 	}
-	if err := ValidateListenAddr(c.Listen); err != nil {
-		return err
-	}
-	if len(c.Services) == 0 {
-		return errors.New("at least one service must be specified in services")
-	}
-	seen := make(map[string]bool, len(c.Services))
-	for i, s := range c.Services {
-		if s.Name == "" || len(s.Name) > 255 {
-			return fmt.Errorf("services[%d]: name must be 1..255 bytes", i)
+	seenServers := make(map[string]bool, len(c.Servers))
+	seenListens := make(listenSet)
+
+	for si := range c.Servers {
+		eff := c.EffectiveServerConfig(si)
+		if eff.Name == "" {
+			return fmt.Errorf("servers[%d]: name must not be empty", si)
 		}
-		if s.Proto != "tcp" && s.Proto != "udp" {
-			return fmt.Errorf("services[%d] (%s): proto must be \"tcp\" or \"udp\", got %q", i, s.Name, s.Proto)
+		if seenServers[eff.Name] {
+			return fmt.Errorf("servers[%d]: duplicate server name %q", si, eff.Name)
 		}
-		if s.Target == "" {
-			return fmt.Errorf("services[%d] (%s): target address must be specified", i, s.Name)
+		seenServers[eff.Name] = true
+
+		if eff.Listen == "" {
+			return fmt.Errorf("servers[%d] (%s): listen address must be specified", si, eff.Name)
 		}
-		key := s.Proto + "|" + s.Name
-		if seen[key] {
-			return fmt.Errorf("services[%d]: duplicate service for %s/%s", i, s.Proto, s.Name)
+		if err := seenListens.add("tunnel", eff.Listen, eff.Name); err != nil {
+			return fmt.Errorf("servers[%d] (%s): %w", si, eff.Name, err)
 		}
-		seen[key] = true
+
+		if len(eff.Services) == 0 {
+			return fmt.Errorf("servers[%d] (%s): at least one service must be specified", si, eff.Name)
+		}
+		seenSvcs := make(map[string]bool, len(eff.Services))
+		for fi, s := range eff.Services {
+			if s.Name == "" || len(s.Name) > 255 {
+				return fmt.Errorf("servers[%d] (%s) services[%d]: name must be 1..255 bytes", si, eff.Name, fi)
+			}
+			if s.Proto != "tcp" && s.Proto != "udp" {
+				return fmt.Errorf("servers[%d] (%s) services[%d] (%s): proto must be \"tcp\" or \"udp\", got %q", si, eff.Name, fi, s.Name, s.Proto)
+			}
+			if s.Target == "" {
+				return fmt.Errorf("servers[%d] (%s) services[%d] (%s): target address must be specified", si, eff.Name, fi, s.Name)
+			}
+			skey := s.Proto + "|" + s.Name
+			if seenSvcs[skey] {
+				return fmt.Errorf("servers[%d] (%s) services[%d]: duplicate service for %s/%s", si, eff.Name, fi, s.Proto, s.Name)
+			}
+			seenSvcs[skey] = true
+		}
+
+		if eff.TLS.CertFile == "" || eff.TLS.KeyFile == "" {
+			return fmt.Errorf("servers[%d] (%s): tls.cert_file and tls.key_file are required", si, eff.Name)
+		}
+		if eff.TLS.RequireClientCert && eff.TLS.CAFile == "" {
+			return fmt.Errorf("servers[%d] (%s): tls.ca_file is required when tls.require_client_cert is true", si, eff.Name)
+		}
 	}
-	if c.TLS.CertFile == "" || c.TLS.KeyFile == "" {
-		return errors.New("tls.cert_file and tls.key_file are required for server")
-	}
-	if c.TLS.RequireClientCert && c.TLS.CAFile == "" {
-		return errors.New("tls.ca_file is required when tls.require_client_cert is true")
-	}
+
 	if c.HeartbeatTimeout <= 0 {
 		return errors.New("heartbeat_timeout must be positive")
 	}

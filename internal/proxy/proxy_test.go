@@ -163,13 +163,16 @@ func TestMultiPortTCPAndUDPForwarding_mTLS(t *testing.T) {
 	defer stopUDPB()
 
 	srvCfg := &config.ServerConfig{
-		Listen: "127.0.0.1:0",
-		Services: []config.ServiceRule{
-			{Name: "app-a", Proto: "tcp", Target: tcpTargetA},
-			{Name: "app-b", Proto: "tcp", Target: tcpTargetB},
-			{Name: "dns-a", Proto: "udp", Target: udpTargetA},
-			{Name: "dns-b", Proto: "udp", Target: udpTargetB},
-		},
+		Servers: []config.ServerListenerConfig{{
+			Name:   "main",
+			Listen: "127.0.0.1:0",
+			Services: []config.ServiceRule{
+				{Name: "app-a", Proto: "tcp", Target: tcpTargetA},
+				{Name: "app-b", Proto: "tcp", Target: tcpTargetB},
+				{Name: "dns-a", Proto: "udp", Target: udpTargetA},
+				{Name: "dns-b", Proto: "udp", Target: udpTargetB},
+			},
+		}},
 		TLS: config.TLSConfig{
 			CertFile:          srvCert,
 			KeyFile:           srvKey,
@@ -194,15 +197,18 @@ func TestMultiPortTCPAndUDPForwarding_mTLS(t *testing.T) {
 	defer srv.Close()
 
 	cliCfg := &config.ClientConfig{
-		Forwards: []config.ForwardRule{
-			{Name: "app-a", Proto: "tcp", Listen: "127.0.0.1:0"},
-			{Name: "app-b", Proto: "tcp", Listen: "127.0.0.1:0"},
-			{Name: "dns-a", Proto: "udp", Listen: "127.0.0.1:0"},
-			{Name: "dns-b", Proto: "udp", Listen: "127.0.0.1:0"},
-			{Name: "unlisted", Proto: "tcp", Listen: "127.0.0.1:0"},
-		},
-		Remotes:    []string{srv.Addr().String()},
-		Transports: []string{"tcp", "udp"},
+		Servers: []config.ClientServerConfig{{
+			Name:       "srv",
+			Remotes:    []string{srv.Addr().String()},
+			Transports: []string{"tcp", "udp"},
+			Forwards: []config.ForwardRule{
+				{Name: "app-a", Proto: "tcp", Listen: "127.0.0.1:0"},
+				{Name: "app-b", Proto: "tcp", Listen: "127.0.0.1:0"},
+				{Name: "dns-a", Proto: "udp", Listen: "127.0.0.1:0"},
+				{Name: "dns-b", Proto: "udp", Listen: "127.0.0.1:0"},
+				{Name: "unlisted", Proto: "tcp", Listen: "127.0.0.1:0"},
+			},
+		}},
 		TLS: config.TLSConfig{
 			CertFile:   cliCert,
 			KeyFile:    cliKey,
@@ -349,11 +355,14 @@ func TestDualStackFastestSelectionAndFailover(t *testing.T) {
 
 	newSrv := func(listen string) *proxy.Server {
 		cfg := &config.ServerConfig{
-			Listen: listen,
-			Services: []config.ServiceRule{
-				{Name: "tcp1", Proto: "tcp", Target: tcpTarget},
-				{Name: "udp1", Proto: "udp", Target: udpTarget},
-			},
+			Servers: []config.ServerListenerConfig{{
+				Name:   "main",
+				Listen: listen,
+				Services: []config.ServiceRule{
+					{Name: "tcp1", Proto: "tcp", Target: tcpTarget},
+					{Name: "udp1", Proto: "udp", Target: udpTarget},
+				},
+			}},
 			TLS: config.TLSConfig{
 				CertFile:          srvCert,
 				KeyFile:           srvKey,
@@ -383,12 +392,15 @@ func TestDualStackFastestSelectionAndFailover(t *testing.T) {
 	defer stopSlowProxy()
 
 	cliCfg := &config.ClientConfig{
-		Forwards: []config.ForwardRule{
-			{Name: "tcp1", Proto: "tcp", Listen: "127.0.0.1:0"},
-			{Name: "udp1", Proto: "udp", Listen: "127.0.0.1:0"},
-		},
-		Remotes:    []string{slowProxyAddr, fastSrv.Addr().String()},
-		Transports: []string{"tcp"},
+		Servers: []config.ClientServerConfig{{
+			Name:       "srv",
+			Remotes:    []string{slowProxyAddr, fastSrv.Addr().String()},
+			Transports: []string{"tcp"},
+			Forwards: []config.ForwardRule{
+				{Name: "tcp1", Proto: "tcp", Listen: "127.0.0.1:0"},
+				{Name: "udp1", Proto: "udp", Listen: "127.0.0.1:0"},
+			},
+		}},
 		TLS: config.TLSConfig{
 			CertFile:   cliCert,
 			KeyFile:    cliKey,
@@ -485,11 +497,14 @@ func TestUDPQUICTransportOnly(t *testing.T) {
 	defer stopUDP()
 
 	srvCfg := &config.ServerConfig{
-		Listen: "127.0.0.1:0",
-		Services: []config.ServiceRule{
-			{Name: "svc-tcp", Proto: "tcp", Target: tcpTarget},
-			{Name: "svc-udp", Proto: "udp", Target: udpTarget},
-		},
+		Servers: []config.ServerListenerConfig{{
+			Name:   "main",
+			Listen: "127.0.0.1:0",
+			Services: []config.ServiceRule{
+				{Name: "svc-tcp", Proto: "tcp", Target: tcpTarget},
+				{Name: "svc-udp", Proto: "udp", Target: udpTarget},
+			},
+		}},
 		TLS: config.TLSConfig{
 			CertFile:          srvCert,
 			KeyFile:           srvKey,
@@ -510,12 +525,15 @@ func TestUDPQUICTransportOnly(t *testing.T) {
 	defer srv.Close()
 
 	cliCfg := &config.ClientConfig{
-		Forwards: []config.ForwardRule{
-			{Name: "svc-tcp", Proto: "tcp", Listen: "127.0.0.1:0"},
-			{Name: "svc-udp", Proto: "udp", Listen: "127.0.0.1:0"},
-		},
-		Remotes:    []string{srv.Addr().String()},
-		Transports: []string{"udp"},
+		Servers: []config.ClientServerConfig{{
+			Name:       "srv",
+			Remotes:    []string{srv.Addr().String()},
+			Transports: []string{"udp"},
+			Forwards: []config.ForwardRule{
+				{Name: "svc-tcp", Proto: "tcp", Listen: "127.0.0.1:0"},
+				{Name: "svc-udp", Proto: "udp", Listen: "127.0.0.1:0"},
+			},
+		}},
 		TLS: config.TLSConfig{
 			CertFile:   cliCert,
 			KeyFile:    cliKey,
@@ -562,5 +580,264 @@ func TestUDPQUICTransportOnly(t *testing.T) {
 	n, err := udpConn.Read(buf)
 	if err != nil || !bytes.Equal(buf[:n], append([]byte("q-udp:"), msg...)) {
 		t.Fatalf("UDP over QUIC mismatch: err=%v got=%q", err, buf[:n])
+	}
+}
+
+func TestMultiServerClient(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// Two completely independent servers with two different CAs/cert chains!
+	ca1, srvCert1, srvKey1, cliCert1, cliKey1 := generateTestCerts(t)
+	ca2, srvCert2, srvKey2, cliCert2, cliKey2 := generateTestCerts(t)
+
+	tcpA, stopTCPA := startTaggedTCPEchoServer(t, "srvA-tcp")
+	defer stopTCPA()
+	udpA, stopUDPA := startTaggedUDPEchoServer(t, "srvA-udp")
+	defer stopUDPA()
+	tcpB, stopTCPB := startTaggedTCPEchoServer(t, "srvB-tcp")
+	defer stopTCPB()
+	udpB, stopUDPB := startTaggedUDPEchoServer(t, "srvB-udp")
+	defer stopUDPB()
+
+	startSrv := func(ca, cert, key, tcpTarget, udpTarget string) *proxy.Server {
+		cfg := &config.ServerConfig{
+			Servers: []config.ServerListenerConfig{{
+				Name:   "main",
+				Listen: "127.0.0.1:0",
+				Services: []config.ServiceRule{
+					{Name: "app", Proto: "tcp", Target: tcpTarget},
+					{Name: "dns", Proto: "udp", Target: udpTarget},
+				},
+			}},
+			TLS: config.TLSConfig{
+				CertFile:          cert,
+				KeyFile:           key,
+				CAFile:            ca,
+				RequireClientCert: true,
+				MinVersion:        "1.3",
+			},
+			HeartbeatTimeout: config.Duration(5 * time.Second),
+		}
+		cfg.ApplyDefaults()
+		s, err := proxy.NewServer(cfg, log)
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		if err := s.Start(ctx); err != nil {
+			t.Fatalf("Server.Start: %v", err)
+		}
+		return s
+	}
+
+	srvA := startSrv(ca1, srvCert1, srvKey1, tcpA, udpA)
+	defer srvA.Close()
+	srvB := startSrv(ca2, srvCert2, srvKey2, tcpB, udpB)
+	defer srvB.Close()
+
+	// One client connecting to BOTH servers simultaneously (same service names
+	// "app"/"dns" on both servers, different local ports and different CAs).
+	cliCfg := &config.ClientConfig{
+		TLS: config.TLSConfig{
+			CertFile:   cliCert1,
+			KeyFile:    cliKey1,
+			CAFile:     ca1,
+			MinVersion: "1.3",
+		},
+		Servers: []config.ClientServerConfig{
+			{
+				Name:    "hk01",
+				Remotes: []string{srvA.Addr().String()},
+				Forwards: []config.ForwardRule{
+					{Name: "app", Proto: "tcp", Listen: "127.0.0.1:0"},
+					{Name: "dns", Proto: "udp", Listen: "127.0.0.1:0"},
+				},
+			},
+			{
+				Name:    "jp01",
+				Remotes: []string{srvB.Addr().String()},
+				TLS: &config.TLSOverride{
+					CertFile: cliCert2,
+					KeyFile:  cliKey2,
+					CAFile:   ca2,
+				},
+				Forwards: []config.ForwardRule{
+					{Name: "app", Proto: "tcp", Listen: "127.0.0.1:0"},
+					{Name: "dns", Proto: "udp", Listen: "127.0.0.1:0"},
+				},
+			},
+		},
+		HeartbeatInterval: config.Duration(300 * time.Millisecond),
+		HeartbeatTimeout:  config.Duration(2 * time.Second),
+	}
+	cliCfg.ApplyDefaults()
+	if err := cliCfg.Validate(); err != nil {
+		t.Fatalf("cliCfg.Validate: %v", err)
+	}
+
+	cli := proxy.NewClient(cliCfg, log)
+	if err := cli.Start(ctx); err != nil {
+		t.Fatalf("Client.Start: %v", err)
+	}
+	defer cli.Close()
+
+	checkTCP := func(server, wantTag string) {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp", cli.ServerTCPAddr(server, "app").String(), 3*time.Second)
+		if err != nil {
+			t.Fatalf("dial TCP (%s): %v", server, err)
+		}
+		defer conn.Close()
+		msg := []byte("hello-" + server)
+		_, _ = conn.Write(msg)
+		_ = conn.(*net.TCPConn).CloseWrite()
+		got, err := io.ReadAll(conn)
+		if err != nil || !bytes.Equal(got, append([]byte(wantTag+":"), msg...)) {
+			t.Fatalf("TCP (%s) mismatch: got=%q err=%v", server, got, err)
+		}
+	}
+
+	checkUDP := func(server, wantTag string) {
+		t.Helper()
+		conn, err := net.DialTimeout("udp", cli.ServerUDPAddr(server, "dns").String(), 3*time.Second)
+		if err != nil {
+			t.Fatalf("dial UDP (%s): %v", server, err)
+		}
+		defer conn.Close()
+		msg := []byte("udp-" + server)
+		_, _ = conn.Write(msg)
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		buf := make([]byte, 1024)
+		n, err := conn.Read(buf)
+		if err != nil || !bytes.Equal(buf[:n], append([]byte(wantTag+":"), msg...)) {
+			t.Fatalf("UDP (%s) mismatch: got=%q err=%v", server, buf[:n], err)
+		}
+	}
+
+	// Both servers work concurrently from the same client.
+	checkTCP("hk01", "srvA-tcp")
+	checkUDP("hk01", "srvA-udp")
+	checkTCP("jp01", "srvB-tcp")
+	checkUDP("jp01", "srvB-udp")
+
+	// Stopping srvA must not affect srvB at all.
+	srvA.Close()
+	checkTCP("jp01", "srvB-tcp")
+	checkUDP("jp01", "srvB-udp")
+}
+
+func TestMultiListenerServer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ca1, srvCert1, srvKey1, cliCert1, cliKey1 := generateTestCerts(t)
+	ca2, srvCert2, srvKey2, cliCert2, cliKey2 := generateTestCerts(t)
+
+	tcpA, stopTCPA := startTaggedTCPEchoServer(t, "lnA")
+	defer stopTCPA()
+	tcpB, stopTCPB := startTaggedTCPEchoServer(t, "lnB")
+	defer stopTCPB()
+
+	// Single Server instance hosting two listeners with distinct CAs & services.
+	srvCfg := &config.ServerConfig{
+		TLS: config.TLSConfig{
+			CertFile:          srvCert1,
+			KeyFile:           srvKey1,
+			CAFile:            ca1,
+			RequireClientCert: true,
+			MinVersion:        "1.3",
+		},
+		Servers: []config.ServerListenerConfig{
+			{
+				Name:   "main",
+				Listen: "127.0.0.1:0",
+				Services: []config.ServiceRule{
+					{Name: "app", Proto: "tcp", Target: tcpA},
+				},
+			},
+			{
+				Name:   "alt",
+				Listen: "127.0.0.1:0",
+				TLS: &config.TLSOverride{
+					CertFile: srvCert2,
+					KeyFile:  srvKey2,
+					CAFile:   ca2,
+				},
+				Services: []config.ServiceRule{
+					{Name: "app", Proto: "tcp", Target: tcpB},
+				},
+			},
+		},
+		HeartbeatTimeout: config.Duration(5 * time.Second),
+	}
+	srvCfg.ApplyDefaults()
+	if err := srvCfg.Validate(); err != nil {
+		t.Fatalf("srvCfg.Validate: %v", err)
+	}
+	srv, err := proxy.NewServer(srvCfg, log)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("Server.Start: %v", err)
+	}
+	defer srv.Close()
+
+	cliCfg := &config.ClientConfig{
+		TLS: config.TLSConfig{
+			CertFile:   cliCert1,
+			KeyFile:    cliKey1,
+			CAFile:     ca1,
+			MinVersion: "1.3",
+		},
+		Servers: []config.ClientServerConfig{
+			{
+				Name:     "main",
+				Remotes:  []string{srv.ServerAddr("main").String()},
+				Forwards: []config.ForwardRule{{Name: "app", Proto: "tcp", Listen: "127.0.0.1:0"}},
+			},
+			{
+				Name:    "alt",
+				Remotes: []string{srv.ServerAddr("alt").String()},
+				TLS: &config.TLSOverride{
+					CertFile: cliCert2,
+					KeyFile:  cliKey2,
+					CAFile:   ca2,
+				},
+				Forwards: []config.ForwardRule{{Name: "app", Proto: "tcp", Listen: "127.0.0.1:0"}},
+			},
+		},
+		HeartbeatInterval: config.Duration(300 * time.Millisecond),
+		HeartbeatTimeout:  config.Duration(2 * time.Second),
+	}
+	cliCfg.ApplyDefaults()
+	cli := proxy.NewClient(cliCfg, log)
+	if err := cli.Start(ctx); err != nil {
+		t.Fatalf("Client.Start: %v", err)
+	}
+	defer cli.Close()
+
+	for _, tc := range []struct {
+		server  string
+		wantTag string
+	}{
+		{"main", "lnA"},
+		{"alt", "lnB"},
+	} {
+		conn, err := net.DialTimeout("tcp", cli.ServerTCPAddr(tc.server, "app").String(), 3*time.Second)
+		if err != nil {
+			t.Fatalf("dial (%s): %v", tc.server, err)
+		}
+		msg := []byte("ping-" + tc.server)
+		_, _ = conn.Write(msg)
+		_ = conn.(*net.TCPConn).CloseWrite()
+		got, err := io.ReadAll(conn)
+		_ = conn.Close()
+		if err != nil || !bytes.Equal(got, append([]byte(tc.wantTag+":"), msg...)) {
+			t.Fatalf("(%s) mismatch: got=%q err=%v", tc.server, got, err)
+		}
 	}
 }

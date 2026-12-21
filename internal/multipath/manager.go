@@ -70,7 +70,7 @@ func (p *pathEntry) stackLabel() string {
 // path as primary, keeps slower paths as warm standbys, and handles automatic
 // failover and exponential-backoff reconnection.
 type Manager struct {
-	cfg       *config.ClientConfig
+	cfg       *config.ClientEndpointConfig
 	log       *slog.Logger
 	onUDPData func(sessionID uint32, payload []byte)
 
@@ -88,7 +88,7 @@ type Manager struct {
 }
 
 // NewManager creates a new dual-stack multi-path tunnel Manager.
-func NewManager(cfg *config.ClientConfig, log *slog.Logger, onUDPData func(sessionID uint32, payload []byte)) *Manager {
+func NewManager(cfg *config.ClientEndpointConfig, log *slog.Logger, onUDPData func(sessionID uint32, payload []byte)) *Manager {
 	if log == nil {
 		log = slog.Default()
 	}
@@ -102,14 +102,9 @@ func NewManager(cfg *config.ClientConfig, log *slog.Logger, onUDPData func(sessi
 	}
 }
 
-// Start resolves all configured remotes into IPv4/IPv6 candidates and begins
-// connecting and monitoring them concurrently.
+// Start schedules the initial DNS lookup and subsequent refreshes in the background.
 func (m *Manager) Start(parentCtx context.Context) error {
 	m.ctx, m.cancel = context.WithCancel(parentCtx)
-
-	if err := m.refreshCandidates(); err != nil {
-		m.log.Warn("initial candidate resolution warning", "err", err)
-	}
 
 	m.wg.Add(1)
 	go m.refreshLoop()
@@ -249,6 +244,10 @@ func (m *Manager) triggerRefresh() {
 
 func (m *Manager) refreshLoop() {
 	defer m.wg.Done()
+	if err := m.refreshCandidates(); err != nil {
+		m.log.Warn("initial candidate resolution warning", "err", err)
+	}
+
 	lastRefresh := time.Now()
 
 	for {
