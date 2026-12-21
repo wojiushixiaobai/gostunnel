@@ -243,3 +243,27 @@ func TestListenOverlap(t *testing.T) {
 		}
 	}
 }
+
+func TestEffectiveClientVerification(t *testing.T) {
+	skip := true
+	cfg := ClientConfig{TLS: TLSConfig{VerifyHostname: true}, Servers: []ClientServerConfig{{
+		Remotes: []string{"localhost:443"}, Forwards: []ForwardRule{{Name: "app", Proto: "tcp", Listen: "8080"}},
+		TLS: &TLSOverride{InsecureSkipVerify: &skip},
+	}}}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("accepted conflicting inherited TLS verification options")
+	}
+	cfg.TLS.VerifyHostname = false
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.TLS.CertFile = "client.crt"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("accepted incomplete identity")
+	}
+	cfg.Servers[0].TLS.KeyFile = "client.key"
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}

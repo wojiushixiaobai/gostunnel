@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"gostunnel/internal/config"
+	"gostunnel/internal/crypto"
 	"gostunnel/internal/multipath"
 )
 
@@ -160,6 +161,16 @@ func (c *Client) Start(parentCtx context.Context) error {
 			return errors.New("at least one server must be configured in servers")
 		}
 		peers = []*Client{c}
+	}
+	// Validate TLS certificates/CA upfront so missing or broken cert files
+	// fail immediately at startup instead of only warning in background dials.
+	for _, p := range peers {
+		if _, err := crypto.BuildClientTLSConfig(p.cfg.TLS, ""); err != nil {
+			return fmt.Errorf("init server %q tls: %w", p.name, err)
+		}
+		if p.cfg.TLS.InsecureSkipVerify {
+			p.log.Warn("server certificate verification disabled", "server", p.name)
+		}
 	}
 	// Bind every forward before starting any DNS lookup or accepting traffic.
 	for i, p := range peers {

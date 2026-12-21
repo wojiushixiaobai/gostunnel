@@ -98,7 +98,7 @@ type TLSConfig struct {
 	KeyFile            string `json:"key_file"`
 	CAFile             string `json:"ca_file"`
 	ServerName         string `json:"server_name,omitempty"`
-	VerifyHostname     bool   `json:"verify_hostname,omitempty"`
+	VerifyHostname     bool   `json:"verify_hostname,omitempty"` // explicit requirement, incompatible with insecure_skip_verify
 	RequireClientCert  bool   `json:"require_client_cert"`
 	InsecureSkipVerify bool   `json:"insecure_skip_verify,omitempty"`
 	MinVersion         string `json:"min_version"` // "1.2" or "1.3" (default "1.3")
@@ -376,6 +376,9 @@ func (c *ClientConfig) Validate() error {
 		if _, err := ParseTLSMinVersion(effTLS.MinVersion); err != nil {
 			return fmt.Errorf("servers[%d] (%s): %w", si, srv.Name, err)
 		}
+		if err := effTLS.ValidateClient(); err != nil {
+			return fmt.Errorf("servers[%d] (%s): %w", si, srv.Name, err)
+		}
 	}
 
 	if c.ReconnectMin <= 0 || c.ReconnectMax < c.ReconnectMin {
@@ -402,6 +405,17 @@ func validateTimeouts(dial, udp Duration) error {
 	}
 	if udp <= 0 {
 		return errors.New("udp_timeout must be positive")
+	}
+	return nil
+}
+
+// ValidateClient checks the effective TLS settings after per-server overrides.
+func (cfg TLSConfig) ValidateClient() error {
+	if cfg.InsecureSkipVerify && cfg.VerifyHostname {
+		return errors.New("tls.insecure_skip_verify conflicts with tls.verify_hostname")
+	}
+	if (cfg.CertFile != "") != (cfg.KeyFile != "") {
+		return errors.New("tls.cert_file and tls.key_file must both be set")
 	}
 	return nil
 }
