@@ -1,0 +1,12 @@
+# Build outputs
+/bin/
+/gostunnel
+/gostunnel-*
+
+# Runtime certificates and logs
+/certs/
+/logs/
+*.log
+*.crt
+*.key
+*.pem

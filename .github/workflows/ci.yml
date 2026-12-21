@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+    tags: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test ./... -count=1
+      - run: make linux
+        env:
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
+      - name: Package Linux binaries
+        run: |
+          mkdir -p dist package/licenses
+          cp config-*-example.json README.md LICENSE gostunnel.service package/
+          for binary in gostunnel-*; do
+            arch="${binary#gostunnel-}"
+            install -m 755 "$binary" package/gostunnel
+            tar -C package -czf "dist/gostunnel-linux-${arch}.tar.gz" .
+          done
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: linux-packages
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: linux-packages
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" gostunnel-linux-*.tar.gz --generate-notes

@@ -1,0 +1,28 @@
+{
+  "mode": "client",
+  "forwards": [
+    { "name": "ssh", "proto": "tcp", "listen": "[::]:2222" },
+    { "name": "web", "proto": "tcp", "listen": "[::]:18080" },
+    { "name": "dns", "proto": "udp", "listen": "[::]:5353" }
+  ],
+  "remotes": [
+    "127.0.0.1:8443",
+    "[::1]:8443"
+  ],
+  "tls": {
+    "cert_file": "certs/client.crt",
+    "key_file": "certs/client.key",
+    "ca_file": "certs/ca.crt",
+    "min_version": "1.3"
+  },
+  "heartbeat_interval": "5s",
+  "heartbeat_timeout": "12s",
+  "reconnect_min": "1s",
+  "reconnect_max": "30s",
+  "dial_timeout": "5s",
+  "udp_timeout": "60s",
+  "switch_threshold": 0.2,
+  "switch_min_delta": "15ms",
+  "log_level": "info",
+  "log_file": "logs/client.log"
+}
