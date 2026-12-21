@@ -3,6 +3,7 @@ package tunnel
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -27,11 +28,69 @@ func DefaultQUICConfig(idleTimeout time.Duration) *quic.Config {
 	}
 }
 
+// sharedQUICTransport multiplexes all outbound QUIC connections of the same
+// address family ("udp4" or "udp6") over a single local ephemeral UDP socket.
+// When the last connection using it closes, the underlying transport and socket
+// are automatically closed so no descriptors leak.
+type sharedQUICTransport struct {
+	network string
+	tr      *quic.Transport
+	udpConn *net.UDPConn
+	refs    int
+}
+
+var (
+	sharedQUICMu sync.Mutex
+	sharedQUIC   = make(map[string]*sharedQUICTransport)
+)
+
+func acquireQUICTransport(network string) (*sharedQUICTransport, error) {
+	sharedQUICMu.Lock()
+	defer sharedQUICMu.Unlock()
+
+	if st, ok := sharedQUIC[network]; ok {
+		st.refs++
+		return st, nil
+	}
+
+	udpConn, err := net.ListenUDP(network, nil)
+	if err != nil {
+		return nil, fmt.Errorf("listen local %s: %w", network, err)
+	}
+	st := &sharedQUICTransport{
+		network: network,
+		tr:      &quic.Transport{Conn: udpConn},
+		udpConn: udpConn,
+		refs:    1,
+	}
+	sharedQUIC[network] = st
+	return st, nil
+}
+
+func releaseQUICTransport(st *sharedQUICTransport, err error) {
+	if st == nil {
+		return
+	}
+	closed := errors.Is(err, quic.ErrTransportClosed)
+	sharedQUICMu.Lock()
+	st.refs--
+	last := st.refs == 0
+	// Stop new dials immediately, but let existing users release their own references.
+	if (closed || last) && sharedQUIC[st.network] == st {
+		delete(sharedQUIC, st.network)
+	}
+	sharedQUICMu.Unlock()
+
+	if last {
+		_ = st.tr.Close()
+		_ = st.udpConn.Close()
+	}
+}
+
 type quicStreamConn struct {
-	stream  quic.Stream
-	qConn   quic.Connection
-	tr      *quic.Transport // non-nil on client side
-	udpConn *net.UDPConn    // non-nil on client side
+	stream quic.Stream
+	qConn  quic.Connection
+	shared *sharedQUICTransport // non-nil on client side
 
 	closeOnce sync.Once
 }
@@ -50,12 +109,7 @@ func (c *quicStreamConn) Close() error {
 		c.stream.CancelWrite(0)
 		_ = c.stream.Close()
 		_ = c.qConn.CloseWithError(0, "session closed")
-		if c.tr != nil {
-			_ = c.tr.Close()
-		}
-		if c.udpConn != nil {
-			_ = c.udpConn.Close()
-		}
+		releaseQUICTransport(c.shared, nil)
 	})
 	return nil
 }
@@ -81,39 +135,36 @@ func (c *quicStreamConn) SetWriteDeadline(t time.Time) error {
 }
 
 // DialQUIC establishes a QUIC (TLS 1.3 over UDP) tunnel connection on udp4 or udp6
-// and opens its primary multiplexed bidirectional stream as a net.Conn.
+// using the shared address-family transport and opens its primary multiplexed
+// bidirectional stream as a net.Conn.
 func DialQUIC(ctx context.Context, network, addr string, tlsCfg *tls.Config, idleTimeout time.Duration) (net.Conn, error) {
 	raddr, err := net.ResolveUDPAddr(network, addr)
 	if err != nil {
 		return nil, fmt.Errorf("resolve %s %s: %w", network, addr, err)
 	}
 
-	udpConn, err := net.ListenUDP(network, nil)
+	st, err := acquireQUICTransport(network)
 	if err != nil {
-		return nil, fmt.Errorf("listen local %s: %w", network, err)
+		return nil, err
 	}
 
-	tr := &quic.Transport{Conn: udpConn}
-	qConn, err := tr.Dial(ctx, raddr, tlsCfg, DefaultQUICConfig(idleTimeout))
+	qConn, err := st.tr.Dial(ctx, raddr, tlsCfg, DefaultQUICConfig(idleTimeout))
 	if err != nil {
-		_ = tr.Close()
-		_ = udpConn.Close()
+		releaseQUICTransport(st, err)
 		return nil, fmt.Errorf("quic dial %s: %w", addr, err)
 	}
 
 	stream, err := qConn.OpenStreamSync(ctx)
 	if err != nil {
 		_ = qConn.CloseWithError(1, "open stream failed")
-		_ = tr.Close()
-		_ = udpConn.Close()
+		releaseQUICTransport(st, err)
 		return nil, fmt.Errorf("quic open stream: %w", err)
 	}
 
 	return &quicStreamConn{
-		stream:  stream,
-		qConn:   qConn,
-		tr:      tr,
-		udpConn: udpConn,
+		stream: stream,
+		qConn:  qConn,
+		shared: st,
 	}, nil
 }
 
