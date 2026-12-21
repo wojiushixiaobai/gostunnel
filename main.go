@@ -174,6 +174,13 @@ func newLogger(levelStr, logFile string) (*slog.Logger, func(), error) {
 	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: level})), cleanup, nil
 }
 
+func reportStartupError(log *slog.Logger, logFile, message string, err error) {
+	fmt.Fprintf(os.Stderr, "error: %s: %v\n", message, err)
+	if logFile != "" {
+		log.Error(message, "err", err)
+	}
+}
+
 func runServer(cfgPath, logPath string) {
 	cfg, err := config.LoadServerConfig(cfgPath)
 	if err != nil {
@@ -193,7 +200,7 @@ func runServer(cfgPath, logPath string) {
 
 	srv, err := proxy.NewServer(cfg, log)
 	if err != nil {
-		log.Error("failed to initialize server", "err", err)
+		reportStartupError(log, cfg.LogFile, "failed to initialize server", err)
 		os.Exit(1)
 	}
 
@@ -201,7 +208,7 @@ func runServer(cfgPath, logPath string) {
 	defer stop()
 
 	if err := srv.Start(ctx); err != nil {
-		log.Error("failed to start server", "err", err)
+		reportStartupError(log, cfg.LogFile, "failed to start server", err)
 		os.Exit(1)
 	}
 
@@ -233,7 +240,7 @@ func runClient(cfgPath, logPath string) {
 	defer stop()
 
 	if err := cli.Start(ctx); err != nil {
-		log.Error("failed to start client", "err", err)
+		reportStartupError(log, cfg.LogFile, "failed to start client", err)
 		os.Exit(1)
 	}
 

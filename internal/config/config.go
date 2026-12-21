@@ -2,6 +2,7 @@ package config
 
 import (
 	"cmp"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -318,6 +319,9 @@ func (c *ClientConfig) Validate() error {
 	if len(c.Servers) == 0 {
 		return errors.New("at least one server must be configured in servers")
 	}
+	if _, err := ParseTLSMinVersion(c.TLS.MinVersion); err != nil {
+		return err
+	}
 	seenServers := make(map[string]bool, len(c.Servers))
 	seenListens := make(listenSet)
 
@@ -367,6 +371,11 @@ func (c *ClientConfig) Validate() error {
 			}
 			seenForwards[fkey] = true
 		}
+
+		effTLS := c.TLS.withOverride(srv.TLS)
+		if _, err := ParseTLSMinVersion(effTLS.MinVersion); err != nil {
+			return fmt.Errorf("servers[%d] (%s): %w", si, srv.Name, err)
+		}
 	}
 
 	if c.ReconnectMin <= 0 || c.ReconnectMax < c.ReconnectMin {
@@ -395,6 +404,18 @@ func validateTimeouts(dial, udp Duration) error {
 		return errors.New("udp_timeout must be positive")
 	}
 	return nil
+}
+
+// ParseTLSMinVersion resolves the minimum version for validation and TLS setup.
+func ParseTLSMinVersion(v string) (uint16, error) {
+	switch v {
+	case "", "1.3":
+		return tls.VersionTLS13, nil
+	case "1.2":
+		return tls.VersionTLS12, nil
+	default:
+		return 0, fmt.Errorf("unsupported tls.min_version %q (expected \"1.2\" or \"1.3\")", v)
+	}
 }
 
 func (c *ServerConfig) ApplyDefaults() {
@@ -447,6 +468,9 @@ func (c *ServerConfig) Validate() error {
 	if len(c.Servers) == 0 {
 		return errors.New("at least one server must be configured in servers")
 	}
+	if _, err := ParseTLSMinVersion(c.TLS.MinVersion); err != nil {
+		return err
+	}
 	seenServers := make(map[string]bool, len(c.Servers))
 	seenListens := make(listenSet)
 
@@ -481,6 +505,9 @@ func (c *ServerConfig) Validate() error {
 			if s.Target == "" {
 				return fmt.Errorf("servers[%d] (%s) services[%d] (%s): target address must be specified", si, eff.Name, fi, s.Name)
 			}
+			if err := validateRemote(s.Target); err != nil {
+				return fmt.Errorf("servers[%d] (%s) services[%d] (%s): %w", si, eff.Name, fi, s.Name, err)
+			}
 			skey := s.Proto + "|" + s.Name
 			if seenSvcs[skey] {
 				return fmt.Errorf("servers[%d] (%s) services[%d]: duplicate service for %s/%s", si, eff.Name, fi, s.Proto, s.Name)
@@ -488,6 +515,9 @@ func (c *ServerConfig) Validate() error {
 			seenSvcs[skey] = true
 		}
 
+		if _, err := ParseTLSMinVersion(eff.TLS.MinVersion); err != nil {
+			return fmt.Errorf("servers[%d] (%s): %w", si, eff.Name, err)
+		}
 		if eff.TLS.CertFile == "" || eff.TLS.KeyFile == "" {
 			return fmt.Errorf("servers[%d] (%s): tls.cert_file and tls.key_file are required", si, eff.Name)
 		}

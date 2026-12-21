@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/tls"
 	"encoding/json"
 	"testing"
 )
@@ -113,6 +114,48 @@ func TestMultiServerConfigValidation(t *testing.T) {
 	srv.ApplyDefaults()
 	if err := srv.Validate(); err != nil {
 		t.Fatalf("expected valid multi-listener server config, got: %v", err)
+	}
+
+	// Invalid service target (missing port) should fail validation.
+	srvBadTarget := srv
+	srvBadTarget.Servers = []ServerListenerConfig{
+		{Name: "a", Listen: "8443", Services: []ServiceRule{{Name: "ssh", Proto: "tcp", Target: "127.0.0.1"}}},
+	}
+	srvBadTarget.ApplyDefaults()
+	if err := srvBadTarget.Validate(); err == nil {
+		t.Fatal("expected invalid service target without port to fail validation")
+	}
+
+	// Valid overrides must not hide an invalid global version.
+	for i := range cli.Servers {
+		cli.Servers[i].TLS = &TLSOverride{MinVersion: "1.2"}
+		srv.Servers[i].TLS = &TLSOverride{MinVersion: "1.3"}
+	}
+	cli.TLS.MinVersion = "1.4"
+	srv.TLS.MinVersion = "1.1"
+	if err := cli.Validate(); err == nil {
+		t.Fatal("accepted invalid global client TLS version")
+	}
+	if err := srv.Validate(); err == nil {
+		t.Fatal("accepted invalid global server TLS version")
+	}
+	cli.TLS.MinVersion = "1.3"
+	srv.TLS.MinVersion = "1.2"
+	cli.Servers[1].TLS.MinVersion = "1.4"
+	srv.Servers[1].TLS.MinVersion = "1.1"
+	if err := cli.Validate(); err == nil {
+		t.Fatal("accepted invalid client TLS override")
+	}
+	if err := srv.Validate(); err == nil {
+		t.Fatal("accepted invalid listener TLS override")
+	}
+}
+
+func TestParseTLSMinVersion(t *testing.T) {
+	for input, want := range map[string]uint16{"": tls.VersionTLS13, "1.2": tls.VersionTLS12, "1.3": tls.VersionTLS13} {
+		if got, err := ParseTLSMinVersion(input); err != nil || got != want {
+			t.Errorf("ParseTLSMinVersion(%q) = %d, %v, want %d", input, got, err, want)
+		}
 	}
 }
 

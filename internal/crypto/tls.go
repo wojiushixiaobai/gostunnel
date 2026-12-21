@@ -10,17 +10,6 @@ import (
 	"gostunnel/internal/config"
 )
 
-func parseMinVersion(v string) (uint16, error) {
-	switch v {
-	case "", "1.3":
-		return tls.VersionTLS13, nil
-	case "1.2":
-		return tls.VersionTLS12, nil
-	default:
-		return 0, fmt.Errorf("unsupported tls min_version %q (expected \"1.2\" or \"1.3\")", v)
-	}
-}
-
 func loadCertPool(caFile string) (*x509.CertPool, error) {
 	pemData, err := os.ReadFile(caFile)
 	if err != nil {
@@ -35,7 +24,7 @@ func loadCertPool(caFile string) (*x509.CertPool, error) {
 
 // BuildServerTLSConfig constructs a hardened tls.Config for the tunnel server.
 func BuildServerTLSConfig(cfg config.TLSConfig) (*tls.Config, error) {
-	minVer, err := parseMinVersion(cfg.MinVersion)
+	minVer, err := config.ParseTLSMinVersion(cfg.MinVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -65,7 +54,7 @@ func BuildServerTLSConfig(cfg config.TLSConfig) (*tls.Config, error) {
 
 // BuildClientTLSConfig constructs a hardened tls.Config for the tunnel client.
 func BuildClientTLSConfig(cfg config.TLSConfig, fallbackServerName string) (*tls.Config, error) {
-	minVer, err := parseMinVersion(cfg.MinVersion)
+	minVer, err := config.ParseTLSMinVersion(cfg.MinVersion)
 	if err != nil {
 		return nil, err
 	}
