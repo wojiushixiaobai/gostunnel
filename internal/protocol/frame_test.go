@@ -57,12 +57,13 @@ func TestFrameErrors(t *testing.T) {
 		t.Fatalf("timestamp roundtrip failed: ts=%d err=%v", ts, err)
 	}
 
-	enc, err := EncodeUDPPayload("dns", []byte("query-bytes"))
+	route := UDPRoute{ClientID: [16]byte{1, 2, 3}, Generation: 123456}
+	enc, err := EncodeUDPPayload(route, "dns", []byte("query-bytes"))
 	if err != nil {
 		t.Fatalf("EncodeUDPPayload: %v", err)
 	}
-	svc, data, err := DecodeUDPPayload(enc)
-	if err != nil || svc != "dns" || !bytes.Equal(data, []byte("query-bytes")) {
+	got, svc, data, err := DecodeUDPPayload(enc)
+	if err != nil || got != route || svc != "dns" || !bytes.Equal(data, []byte("query-bytes")) {
 		t.Fatalf("DecodeUDPPayload mismatch: svc=%q data=%q err=%v", svc, data, err)
 	}
 }
@@ -94,5 +95,19 @@ func BenchmarkDecode(b *testing.B) {
 				i++
 			}
 		})
+	}
+}
+
+func TestUDPRouteBounds(t *testing.T) {
+	for _, bad := range [][]byte{nil, make([]byte, udpRouteSize), make([]byte, udpRouteSize+1), append([]byte{1, 'a'}, make([]byte, 64)...)} {
+		if _, _, _, err := DecodeUDPPayload(bad); err == nil {
+			t.Fatalf("accepted invalid UDP request of length %d", len(bad))
+		}
+	}
+	name := string(bytes.Repeat([]byte("a"), 255))
+	data := make([]byte, 65535)
+	enc, err := EncodeUDPPayload(UDPRoute{}, name, data)
+	if err != nil || len(enc) != MaxPayloadSize {
+		t.Fatalf("max UDP frame: len=%d err=%v", len(enc), err)
 	}
 }

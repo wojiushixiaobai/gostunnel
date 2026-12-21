@@ -1008,3 +1008,136 @@ func TestUDPSessionPinnedAcrossPrimarySwitch(t *testing.T) {
 	}
 	t.Fatal("UDP flow did not fail over after pinned tunnel closed")
 }
+
+func TestServerUDPSocketPersistsAcrossTunnelFailover(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	caFile, srvCert, srvKey, cliCert, cliKey := generateTestCerts(t)
+
+	// UDP backend echoing the exact source addr:port it sees from gostunnel server.
+	udpPC, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp backend: %v", err)
+	}
+	defer udpPC.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, raddr, err := udpPC.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if n > 0 {
+				_, _ = udpPC.WriteTo([]byte(raddr.String()), raddr)
+			}
+		}
+	}()
+
+	// Single gostunnel Server (one listener) accessed by client over TWO paths:
+	// a direct fast path and a delayed TCP proxy path pointing at the SAME server.
+	srvCfg := &config.ServerConfig{
+		Servers: []config.ServerListenerConfig{{
+			Name:   "main",
+			Listen: "127.0.0.1:0",
+			Services: []config.ServiceRule{
+				{Name: "ovpn", Proto: "udp", Target: udpPC.LocalAddr().String()},
+			},
+		}},
+		TLS: config.TLSConfig{
+			CertFile:          srvCert,
+			KeyFile:           srvKey,
+			CAFile:            caFile,
+			RequireClientCert: true,
+			MinVersion:        "1.3",
+		},
+		HeartbeatTimeout: config.Duration(5 * time.Second),
+	}
+	srvCfg.ApplyDefaults()
+	srv, err := proxy.NewServer(srvCfg, log)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("Server.Start: %v", err)
+	}
+	defer srv.Close()
+
+	// Proxy 1 (fast, killable) and Proxy 2 (slower standby) both targeting the SAME server!
+	fastProxyAddr, stopFastProxy := startDelayedTCPProxy(t, srv.Addr().String(), 1*time.Millisecond)
+	defer stopFastProxy()
+	slowProxyAddr, stopSlowProxy := startDelayedTCPProxy(t, srv.Addr().String(), 50*time.Millisecond)
+	defer stopSlowProxy()
+
+	cliCfg := &config.ClientConfig{
+		Servers: []config.ClientServerConfig{{
+			Name:       "hk01",
+			Remotes:    []string{fastProxyAddr, slowProxyAddr},
+			Transports: []string{"tcp"},
+			Forwards: []config.ForwardRule{
+				{Name: "ovpn", Proto: "udp", Listen: "127.0.0.1:0"},
+			},
+		}},
+		TLS: config.TLSConfig{
+			CertFile:   cliCert,
+			KeyFile:    cliKey,
+			CAFile:     caFile,
+			MinVersion: "1.3",
+		},
+		HeartbeatInterval: config.Duration(150 * time.Millisecond),
+		HeartbeatTimeout:  config.Duration(1 * time.Second),
+		ReconnectMin:      config.Duration(200 * time.Millisecond),
+		ReconnectMax:      config.Duration(500 * time.Millisecond),
+	}
+	cliCfg.ApplyDefaults()
+
+	cli := proxy.NewClient(cliCfg, log)
+	if err := cli.Start(ctx); err != nil {
+		t.Fatalf("Client.Start: %v", err)
+	}
+	defer cli.Close()
+
+	waitPrimary := func(addr string, requireStandby bool) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			snap := cli.Manager().Snapshot()
+			if len(snap) == 2 && snap[0].State == "primary" && snap[0].Address == addr && (!requireStandby || snap[1].State == "standby") {
+				return
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+		t.Fatalf("expected primary %s, got %+v", addr, cli.Manager().Snapshot())
+	}
+	waitPrimary(fastProxyAddr, true)
+
+	udpConn, err := net.DialTimeout("udp", cli.UDPAddr("ovpn").String(), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial local UDP: %v", err)
+	}
+	defer udpConn.Close()
+
+	queryPeer := func() string {
+		t.Helper()
+		_, _ = udpConn.Write([]byte("ping"))
+		_ = udpConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		buf := make([]byte, 256)
+		n, err := udpConn.Read(buf)
+		if err != nil {
+			t.Fatalf("udp read: %v", err)
+		}
+		return string(buf[:n])
+	}
+
+	beforeFailoverPeer := queryPeer()
+
+	stopFastProxy()
+	waitPrimary(slowProxyAddr, false)
+
+	afterFailoverPeer := queryPeer()
+	if afterFailoverPeer != beforeFailoverPeer {
+		t.Fatalf("server backend UDP source port changed on tunnel failover: before=%s after=%s",
+			beforeFailoverPeer, afterFailoverPeer)
+	}
+}

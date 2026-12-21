@@ -10,7 +10,7 @@ import (
 const (
 	Version        uint8 = 1
 	HeaderSize           = 12
-	MaxPayloadSize       = 65535 + 256
+	MaxPayloadSize       = 65535 + 256 + udpRouteSize
 )
 
 // FrameType defines the multiplexed tunnel frame type.
@@ -164,33 +164,43 @@ func DecodeTimestamp(b []byte) (int64, error) {
 	return int64(binary.BigEndian.Uint64(b)), nil
 }
 
-// EncodeUDPPayload prefixes a UDP datagram with a 1-byte service name length
-// and the service name so each client->server UDP frame is self-routing even
-// across instant tunnel failovers.
-func EncodeUDPPayload(service string, data []byte) ([]byte, error) {
+// UDPRoute is stable across paths except for Generation, which increases on rebind.
+type UDPRoute struct {
+	ClientID   [16]byte
+	Generation uint32
+}
+
+// A zero service length distinguishes routed requests from the old format.
+const udpRouteSize = 1 + 16 + 4
+
+func EncodeUDPPayload(route UDPRoute, service string, data []byte) ([]byte, error) {
 	if len(service) == 0 || len(service) > 255 {
 		return nil, fmt.Errorf("protocol: invalid UDP service name length %d", len(service))
 	}
-	total := 1 + len(service) + len(data)
+	total := udpRouteSize + 1 + len(service) + len(data)
 	if total > MaxPayloadSize {
 		return nil, ErrPayloadTooLarge
 	}
 	out := make([]byte, total)
-	out[0] = byte(len(service))
-	copy(out[1:], service)
-	copy(out[1+len(service):], data)
+	copy(out[1:17], route.ClientID[:])
+	binary.BigEndian.PutUint32(out[17:], route.Generation)
+	out[udpRouteSize] = byte(len(service))
+	copy(out[udpRouteSize+1:], service)
+	copy(out[udpRouteSize+1+len(service):], data)
 	return out, nil
 }
 
-// DecodeUDPPayload extracts the service name and raw UDP datagram from a
-// client->server FrameUDPData payload.
-func DecodeUDPPayload(payload []byte) (string, []byte, error) {
-	if len(payload) < 2 {
-		return "", nil, errors.New("protocol: UDP payload too short")
+func DecodeUDPPayload(payload []byte) (UDPRoute, string, []byte, error) {
+	var route UDPRoute
+	if len(payload) <= udpRouteSize || payload[0] != 0 {
+		return route, "", nil, errors.New("protocol: invalid UDP route header")
 	}
+	copy(route.ClientID[:], payload[1:17])
+	route.Generation = binary.BigEndian.Uint32(payload[17:])
+	payload = payload[udpRouteSize:]
 	nameLen := int(payload[0])
 	if nameLen == 0 || 1+nameLen > len(payload) {
-		return "", nil, fmt.Errorf("protocol: invalid UDP service name length %d", nameLen)
+		return route, "", nil, fmt.Errorf("protocol: invalid UDP service name length %d", nameLen)
 	}
-	return string(payload[1 : 1+nameLen]), payload[1+nameLen:], nil
+	return route, string(payload[1 : 1+nameLen]), payload[1+nameLen:], nil
 }

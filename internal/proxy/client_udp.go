@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"gostunnel/internal/protocol"
 	"gostunnel/internal/tunnel"
 )
 
@@ -25,7 +26,9 @@ type clientUDPEntry struct {
 	// Pin an active UDP flow to its tunnel session while that session stays
 	// alive, so RTT-based primary switches do not change the server-side
 	// backend UDP source port and break stateful UDP protocols (e.g. OpenVPN).
-	sess atomic.Pointer[tunnel.Session]
+	// Only the service's serveUDP goroutine selects the path and sends requests.
+	sess  *tunnel.Session
+	route protocol.UDPRoute
 }
 
 func (c *Client) serveUDP(ctx context.Context, service string, pc *net.UDPConn) {
@@ -49,11 +52,12 @@ func (c *Client) serveUDP(ctx context.Context, service string, pc *net.UDPConn) 
 			c.log.Debug("drop UDP packet: no healthy tunnel path", "service", service, "client", addr)
 			continue
 		}
-		if err := sess.SendUDPRequest(entry.id, service, buf[:n]); err != nil {
+		if err := sess.SendUDPRequest(entry.id, entry.route, service, buf[:n]); err != nil {
 			// If the pinned session died mid-send, fail over immediately.
 			if next, nerr := c.manager.TryActiveSession(); nerr == nil && next != sess {
-				entry.sess.Store(next)
-				if err2 := next.SendUDPRequest(entry.id, service, buf[:n]); err2 != nil {
+				entry.sess = next
+				entry.route.Generation++
+				if err2 := next.SendUDPRequest(entry.id, entry.route, service, buf[:n]); err2 != nil {
 					c.log.Debug("send UDP frame failed", "service", service, "client", addr, "err", err2)
 				}
 				continue
@@ -74,7 +78,7 @@ func (c *Client) resolveUDPSession(service string, pc *net.UDPConn, addr netip.A
 	c.udpMu.RUnlock()
 
 	if entry != nil {
-		if sess := entry.sess.Load(); sess != nil && sess.IsAlive() {
+		if sess := entry.sess; sess != nil && sess.IsAlive() {
 			return entry, sess
 		}
 	}
@@ -85,7 +89,8 @@ func (c *Client) resolveUDPSession(service string, pc *net.UDPConn, addr netip.A
 	if entry == nil {
 		entry = c.getOrCreateUDPEntry(service, pc, addr)
 	}
-	entry.sess.Store(sess)
+	entry.sess = sess
+	entry.route.Generation++
 	return entry, sess
 }
 
@@ -107,6 +112,7 @@ func (c *Client) getOrCreateUDPEntry(service string, pc *net.UDPConn, addr netip
 	id := c.nextUDPID
 	e := &clientUDPEntry{
 		id:      id,
+		route:   protocol.UDPRoute{ClientID: c.udpClientID},
 		service: service,
 		conn:    pc,
 		addr:    addr,

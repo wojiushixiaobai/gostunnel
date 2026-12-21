@@ -155,11 +155,11 @@ func (s *Session) OpenStream(service string) (*Stream, error) {
 }
 
 // SendUDPRequest encodes the service and data into a single owned queue entry.
-func (s *Session) SendUDPRequest(sessionID uint32, service string, data []byte) error {
+func (s *Session) SendUDPRequest(sessionID uint32, route protocol.UDPRoute, service string, data []byte) error {
 	if !s.IsAlive() {
 		return ErrSessionClosed
 	}
-	payload, err := protocol.EncodeUDPPayload(service, data)
+	payload, err := protocol.EncodeUDPPayload(route, service, data)
 	if err != nil {
 		return err
 	}

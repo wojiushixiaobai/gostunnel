@@ -73,19 +73,26 @@ func TestOneWayUDPActivity(t *testing.T) {
 	const timeout = 300 * time.Millisecond
 	table := newServerUDPTable(map[string]string{"a": pc.LocalAddr().String()}, time.Second, timeout, slog.Default())
 	defer table.closeAll()
-	payload, err := protocol.EncodeUDPPayload("a", []byte("x"))
+	payload, err := protocol.EncodeUDPPayload(protocol.UDPRoute{}, "a", []byte("x"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	socket := func() net.Conn { table.mu.Lock(); defer table.mu.Unlock(); return table.conns[1].conn }
-	table.handlePacket(nil, 1, payload)
+	socket := func() net.Conn {
+		table.mu.Lock()
+		defer table.mu.Unlock()
+		if e := table.conns[serverUDPKey{sessionID: 1}]; e != nil {
+			return e.conn
+		}
+		return nil
+	}
+	table.handlePacket(nil, [32]byte{}, 1, payload)
 	first := socket()
 	if first == nil {
 		t.Fatal("no backend socket")
 	}
 	for range 6 {
 		time.Sleep(timeout / 4)
-		table.handlePacket(nil, 1, payload)
+		table.handlePacket(nil, [32]byte{}, 1, payload)
 		if socket() != first {
 			t.Fatal("active socket replaced")
 		}
@@ -117,11 +124,11 @@ func TestUDPWrapAndServiceBinding(t *testing.T) {
 	defer table.closeAll()
 	pc.SetReadDeadline(time.Now().Add(time.Second))
 	for _, service := range []string{"a", "b", "a"} {
-		p, err := protocol.EncodeUDPPayload(service, []byte(service))
+		p, err := protocol.EncodeUDPPayload(protocol.UDPRoute{}, service, []byte(service))
 		if err != nil {
 			t.Fatal(err)
 		}
-		table.handlePacket(nil, a.id, p)
+		table.handlePacket(nil, [32]byte{}, a.id, p)
 	}
 	for range 2 {
 		var buf [1]byte
@@ -150,7 +157,7 @@ func BenchmarkUDPSessionHit(b *testing.B) {
 	defer peer.Close()
 	sess := tunnel.NewSession(a, tunnel.SessionOptions{})
 	defer sess.Close()
-	c.getOrCreateUDPEntry("dns", nil, addr).sess.Store(sess)
+	c.getOrCreateUDPEntry("dns", nil, addr).sess = sess
 	b.ReportAllocs()
 	for b.Loop() {
 		c.resolveUDPSession("dns", nil, addr)
@@ -188,4 +195,53 @@ func TestClientBindRollback(t *testing.T) {
 		t.Fatalf("first listener not released: %v", err)
 	}
 	rebound.Close()
+}
+
+func TestUDPFlowIsolationAndRebinding(t *testing.T) {
+	backend, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	table := newServerUDPTable(map[string]string{"dns": backend.LocalAddr().String()}, time.Second, 10*time.Second, slog.Default())
+	defer table.closeAll()
+	newSession := func() *tunnel.Session {
+		a, b := net.Pipe()
+		s := tunnel.NewSession(a, tunnel.SessionOptions{})
+		t.Cleanup(func() { s.Close(); b.Close() })
+		return s
+	}
+	old, current, other := newSession(), newSession(), newSession()
+	send := func(s *tunnel.Session, key serverUDPKey, generation uint32) *serverUDPEntry {
+		t.Helper()
+		payload, err := protocol.EncodeUDPPayload(protocol.UDPRoute{ClientID: key.clientID, Generation: generation}, "dns", []byte("query"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		table.handlePacket(s, key.peer, key.sessionID, payload)
+		table.mu.Lock()
+		defer table.mu.Unlock()
+		entry := table.conns[key]
+		if entry == nil {
+			t.Fatal("missing UDP flow")
+		}
+		return entry
+	}
+	key := serverUDPKey{sessionID: 1, clientID: [16]byte{1}, peer: [32]byte{1}}
+	first := send(old, key, 1)
+	otherClient, otherPeer := key, key
+	otherClient.clientID[0]++
+	otherPeer.peer[0]++
+	if send(other, otherClient, 1).conn == first.conn || send(other, otherPeer, 1).conn == first.conn || first.replySess.Load() != old {
+		t.Fatal("unrelated clients shared a UDP flow")
+	}
+	if send(current, key, 2).conn != first.conn || first.replySess.Load() != current {
+		t.Fatal("failover did not preserve the backend socket and move replies")
+	}
+	for _, generation := range []uint32{1, 2} {
+		send(old, key, generation)
+		if first.replySess.Load() != current {
+			t.Fatalf("old path reclaimed generation %d", generation)
+		}
+	}
 }

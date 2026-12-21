@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -30,6 +31,7 @@ type Server struct {
 	log         *slog.Logger
 	tcpServices map[string]string
 	udpServices map[string]string
+	udpTable    *serverUDPTable
 	peers       []*Server // non-empty only when managing multiple server listeners
 
 	tcpLn   net.Listener
@@ -93,6 +95,7 @@ func newSingleServer(cfg *config.ServerEndpointConfig, log *slog.Logger) (*Serve
 		log:         log,
 		tcpServices: tcpServices,
 		udpServices: udpServices,
+		udpTable:    newServerUDPTable(udpServices, cfg.DialTimeout.Duration(), cfg.UDPTimeout.Duration(), log),
 		sessions:    make(map[*tunnel.Session]struct{}),
 	}, nil
 }
@@ -234,6 +237,9 @@ func (s *Server) Close() {
 	for _, sess := range active {
 		_ = sess.Close()
 	}
+	if s.udpTable != nil {
+		s.udpTable.closeAll()
+	}
 	s.wg.Wait()
 }
 
@@ -289,7 +295,7 @@ func (s *Server) handleTCPTunnelConn(ctx context.Context, rawConn net.Conn) {
 		_ = rawConn.Close()
 		return
 	}
-	s.serveTunnelSession(ctx, "tcp", tlsConn)
+	s.serveTunnelSession(ctx, "tcp", tlsConn, tlsConn.ConnectionState())
 }
 
 func (s *Server) handleQUICTunnelConn(ctx context.Context, qConn quic.Connection) {
@@ -301,12 +307,14 @@ func (s *Server) handleQUICTunnelConn(ctx context.Context, qConn quic.Connection
 		_ = qConn.CloseWithError(1, "accept stream failed")
 		return
 	}
-	s.serveTunnelSession(ctx, "udp", streamConn)
+	s.serveTunnelSession(ctx, "udp", streamConn, qConn.ConnectionState().TLS)
 }
 
-func (s *Server) serveTunnelSession(ctx context.Context, transport string, conn net.Conn) {
-	udpTable := newServerUDPTable(s.udpServices, s.cfg.DialTimeout.Duration(), s.cfg.UDPTimeout.Duration(), s.log)
-
+func (s *Server) serveTunnelSession(ctx context.Context, transport string, conn net.Conn, state tls.ConnectionState) {
+	var peer [32]byte
+	if len(state.VerifiedChains) > 0 {
+		peer = sha256.Sum256(state.VerifiedChains[0][0].Raw)
+	}
 	sess := tunnel.NewSession(conn, tunnel.SessionOptions{
 		HeartbeatTimeout: s.cfg.HeartbeatTimeout.Duration(),
 		Logger:           s.log.With("proto", transport, "peer", conn.RemoteAddr()),
@@ -314,10 +322,7 @@ func (s *Server) serveTunnelSession(ctx context.Context, transport string, conn 
 			s.handleTCPStream(ctx, service, stream)
 		},
 		OnUDPData: func(curSess *tunnel.Session, sessionID uint32, payload []byte) {
-			udpTable.handlePacket(curSess, sessionID, payload)
-		},
-		OnClose: func(err error) {
-			udpTable.closeAll()
+			s.udpTable.handlePacket(curSess, peer, sessionID, payload)
 		},
 	})
 
@@ -336,7 +341,6 @@ func (s *Server) serveTunnelSession(ctx context.Context, transport string, conn 
 	s.sessMu.Lock()
 	delete(s.sessions, sess)
 	s.sessMu.Unlock()
-	udpTable.closeAll()
 
 	s.log.Info("client disconnected", "proto", transport, "remote", conn.RemoteAddr())
 }

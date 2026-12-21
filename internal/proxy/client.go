@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -26,10 +27,11 @@ type Client struct {
 	tcpLns   map[string]net.Listener
 	udpConns map[string]*net.UDPConn
 
-	udpMu     sync.RWMutex
-	udpByKey  map[clientUDPKey]*clientUDPEntry
-	udpByID   map[uint32]*clientUDPEntry
-	nextUDPID uint32 // protected by udpMu
+	udpMu       sync.RWMutex
+	udpByKey    map[clientUDPKey]*clientUDPEntry
+	udpByID     map[uint32]*clientUDPEntry
+	udpClientID [16]byte
+	nextUDPID   uint32 // protected by udpMu
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -67,6 +69,7 @@ func newSingleClient(cfg *config.ClientEndpointConfig, log *slog.Logger) *Client
 		udpByKey: make(map[clientUDPKey]*clientUDPEntry),
 		udpByID:  make(map[uint32]*clientUDPEntry),
 	}
+	rand.Read(c.udpClientID[:])
 	c.manager = multipath.NewManager(cfg, log, c.handleTunnelUDP)
 	return c
 }

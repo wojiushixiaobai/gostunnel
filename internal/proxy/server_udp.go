@@ -4,15 +4,24 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gostunnel/internal/protocol"
 	"gostunnel/internal/tunnel"
 )
 
+type serverUDPKey struct {
+	peer      [32]byte
+	clientID  [16]byte
+	sessionID uint32
+}
+
 type serverUDPEntry struct {
-	service string
-	conn    net.Conn
+	generation uint32 // protected by serverUDPTable.mu
+	service    string
+	conn       net.Conn
+	replySess  atomic.Pointer[tunnel.Session]
 }
 
 type serverUDPTable struct {
@@ -22,7 +31,7 @@ type serverUDPTable struct {
 	log         *slog.Logger
 
 	mu     sync.Mutex
-	conns  map[uint32]serverUDPEntry
+	conns  map[serverUDPKey]*serverUDPEntry
 	closed bool
 }
 
@@ -32,12 +41,12 @@ func newServerUDPTable(targets map[string]string, dialTimeout, udpTimeout time.D
 		dialTimeout: dialTimeout,
 		udpTimeout:  udpTimeout,
 		log:         log,
-		conns:       make(map[uint32]serverUDPEntry),
+		conns:       make(map[serverUDPKey]*serverUDPEntry),
 	}
 }
 
-func (t *serverUDPTable) handlePacket(sess *tunnel.Session, sessionID uint32, payload []byte) {
-	service, data, err := protocol.DecodeUDPPayload(payload)
+func (t *serverUDPTable) handlePacket(sess *tunnel.Session, peer [32]byte, sessionID uint32, payload []byte) {
+	route, service, data, err := protocol.DecodeUDPPayload(payload)
 	if err != nil {
 		t.log.Debug("invalid UDP payload", "err", err)
 		return
@@ -49,66 +58,81 @@ func (t *serverUDPTable) handlePacket(sess *tunnel.Session, sessionID uint32, pa
 		return
 	}
 
+	key := serverUDPKey{peer: peer, clientID: route.ClientID, sessionID: sessionID}
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
 		return
 	}
-	entry, exists := t.conns[sessionID]
-	t.mu.Unlock()
-	if exists && entry.service != service {
-		t.log.Debug("drop UDP frame: service mismatch", "session_id", sessionID, "service", service)
-		return
-	}
-	conn := entry.conn
-	if !exists {
-		var err error
-		conn, err = net.DialTimeout("udp", target, t.dialTimeout)
+	entry := t.conns[key]
+	if entry == nil {
+		t.mu.Unlock()
+		dialed, err := net.DialTimeout("udp", target, t.dialTimeout)
 		if err != nil {
 			t.log.Warn("dial UDP target failed", "service", service, "target", target, "err", err)
 			return
 		}
-		// A session dispatches packets serially, but closeAll can run during dial.
 		t.mu.Lock()
 		if t.closed {
 			t.mu.Unlock()
-			_ = conn.Close()
+			_ = dialed.Close()
 			return
 		}
-		t.conns[sessionID] = serverUDPEntry{service: service, conn: conn}
-		t.mu.Unlock()
-		go t.readBackLoop(sess, sessionID, conn)
+		// A competing path may have installed this flow while dialing.
+		entry = t.conns[key]
+		if entry == nil {
+			entry = &serverUDPEntry{service: service, conn: dialed, generation: route.Generation}
+			entry.replySess.Store(sess)
+			t.conns[key] = entry
+			go t.readBackLoop(key, entry)
+		} else {
+			defer dialed.Close()
+		}
 	}
+	if entry.service != service || route.Generation < entry.generation ||
+		(route.Generation == entry.generation && entry.replySess.Load() != sess) {
+		t.mu.Unlock()
+		return
+	}
+	if route.Generation > entry.generation {
+		entry.generation = route.Generation
+		entry.replySess.Store(sess)
+	}
+	t.mu.Unlock()
+
 	// Outbound traffic also keeps the pending backend read alive.
-	_ = conn.SetDeadline(time.Now().Add(t.udpTimeout))
-	if _, err := conn.Write(data); err != nil {
+	_ = entry.conn.SetDeadline(time.Now().Add(t.udpTimeout))
+	if _, err := entry.conn.Write(data); err != nil {
 		t.log.Debug("write UDP target failed", "service", service, "target", target, "err", err)
-		t.removeConn(sessionID, conn)
+		t.removeConn(key, entry.conn)
 	}
 }
 
-func (t *serverUDPTable) readBackLoop(sess *tunnel.Session, sessionID uint32, conn net.Conn) {
-	defer t.removeConn(sessionID, conn)
+func (t *serverUDPTable) readBackLoop(key serverUDPKey, entry *serverUDPEntry) {
+	defer t.removeConn(key, entry.conn)
 
 	buf := make([]byte, 65535)
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(t.udpTimeout))
-		n, err := conn.Read(buf)
+		_ = entry.conn.SetReadDeadline(time.Now().Add(t.udpTimeout))
+		n, err := entry.conn.Read(buf)
 		if err != nil {
 			return
 		}
 		if n > 0 {
-			if err := sess.SendUDP(sessionID, buf[:n]); err != nil {
-				return
+			// Keep the backend UDP socket alive across tunnel failover: if the
+			// previous tunnel session just closed, drop this single reply and
+			// wait for the client's next packet on the new tunnel to rebind replySess.
+			if sess := entry.replySess.Load(); sess != nil {
+				_ = sess.SendUDP(key.sessionID, buf[:n])
 			}
 		}
 	}
 }
 
-func (t *serverUDPTable) removeConn(sessionID uint32, conn net.Conn) {
+func (t *serverUDPTable) removeConn(key serverUDPKey, conn net.Conn) {
 	t.mu.Lock()
-	if cur, ok := t.conns[sessionID]; ok && cur.conn == conn {
-		delete(t.conns, sessionID)
+	if cur, ok := t.conns[key]; ok && cur.conn == conn {
+		delete(t.conns, key)
 	}
 	t.mu.Unlock()
 	_ = conn.Close()
@@ -125,7 +149,7 @@ func (t *serverUDPTable) closeAll() {
 	for _, c := range t.conns {
 		conns = append(conns, c.conn)
 	}
-	t.conns = make(map[uint32]serverUDPEntry)
+	t.conns = make(map[serverUDPKey]*serverUDPEntry)
 	t.mu.Unlock()
 
 	for _, c := range conns {

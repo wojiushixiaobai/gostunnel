@@ -99,14 +99,14 @@ func TestDispatchDuringBackpressure(t *testing.T) {
 func TestQueuedPayloadOwnership(t *testing.T) {
 	s := &Session{dataCh: make(chan protocol.Frame, 2), doneCh: make(chan struct{})}
 	buf := []byte("query")
-	if err := s.SendUDPRequest(1, "dns", buf); err != nil {
+	if err := s.SendUDPRequest(1, protocol.UDPRoute{}, "dns", buf); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.SendUDP(1, buf); err != nil {
 		t.Fatal(err)
 	}
 	clear(buf)
-	service, data, err := protocol.DecodeUDPPayload((<-s.dataCh).Payload)
+	_, service, data, err := protocol.DecodeUDPPayload((<-s.dataCh).Payload)
 	if err != nil || service != "dns" || string(data) != "query" {
 		t.Fatalf("request: %s %q %v", service, data, err)
 	}

@@ -30,7 +30,7 @@ func BenchmarkOutbound(b *testing.B) {
 			b.SetBytes(int64(tc.size))
 			for b.Loop() {
 				if tc.udp {
-					if err := s.SendUDPRequest(1, "dns", payload); err != nil {
+					if err := s.SendUDPRequest(1, protocol.UDPRoute{}, "dns", payload); err != nil {
 						b.Fatal(err)
 					}
 				} else if _, err := st.Write(payload); err != nil {
