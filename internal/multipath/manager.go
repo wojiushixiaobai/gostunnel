@@ -194,6 +194,23 @@ func (m *Manager) getPrimarySession() *tunnel.Session {
 	return nil
 }
 
+// RawRemoteForSession returns the configured remote string that produced sess.
+// It is used to distinguish path switches within the same server endpoint
+// (e.g. IPv4 to IPv6) from switches across different remote endpoints.
+func (m *Manager) RawRemoteForSession(sess *tunnel.Session) string {
+	if sess == nil {
+		return ""
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, p := range m.paths {
+		if p.session == sess {
+			return p.cand.RawRemote
+		}
+	}
+	return ""
+}
+
 // Snapshot returns the current status of all managed paths sorted by role and RTT.
 func (m *Manager) Snapshot() []PathStatus {
 	m.mu.RLock()

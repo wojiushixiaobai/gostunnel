@@ -139,3 +139,19 @@ func TestStartDoesNotWaitForInitialResolution(t *testing.T) {
 		t.Fatal("Start blocked on initial resolution")
 	}
 }
+
+func TestRawRemoteForSession(t *testing.T) {
+	m := NewManager(&config.ClientEndpointConfig{}, nil, nil)
+	p := testPath(t, "relay.example:55550", time.Millisecond)
+	m.paths["tcp4|1.1.1.1:55550"] = p
+	if got := m.RawRemoteForSession(p.session); got != "relay.example:55550" {
+		t.Fatalf("unexpected raw remote: %q", got)
+	}
+	if got := m.RawRemoteForSession(nil); got != "" {
+		t.Fatalf("expected empty raw remote for nil session, got %q", got)
+	}
+	other := testPath(t, "other:55550", time.Millisecond)
+	if got := m.RawRemoteForSession(other.session); got != "" {
+		t.Fatalf("expected empty raw remote for unknown session, got %q", got)
+	}
+}

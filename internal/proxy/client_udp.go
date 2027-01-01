@@ -23,12 +23,16 @@ type clientUDPEntry struct {
 	conn       *net.UDPConn
 	addr       netip.AddrPort
 	lastActive atomic.Int64
-	// Pin an active UDP flow to its tunnel session while that session stays
-	// alive, so RTT-based primary switches do not change the server-side
-	// backend UDP source port and break stateful UDP protocols (e.g. OpenVPN).
-	// Only the service's serveUDP goroutine selects the path and sends requests.
-	sess  *tunnel.Session
-	route protocol.UDPRoute
+	// Keep an active UDP flow on its current session unless the primary moves
+	// to another path for the same configured remote (e.g. IPv4 -> IPv6),
+	// where the server keeps the backend UDP socket keyed by client/flow
+	// identity. Switching across different remote endpoints would change the
+	// server-side backend UDP source port and break stateful UDP protocols
+	// (e.g. OpenVPN). Only the service's serveUDP goroutine selects the path
+	// and sends requests.
+	sess      *tunnel.Session
+	rawRemote string
+	route     protocol.UDPRoute
 }
 
 func (c *Client) serveUDP(ctx context.Context, service string, pc *net.UDPConn) {
@@ -56,6 +60,7 @@ func (c *Client) serveUDP(ctx context.Context, service string, pc *net.UDPConn) 
 			// If the pinned session died mid-send, fail over immediately.
 			if next, nerr := c.manager.TryActiveSession(); nerr == nil && next != sess {
 				entry.sess = next
+				entry.rawRemote = c.manager.RawRemoteForSession(next)
 				entry.route.Generation++
 				if err2 := next.SendUDPRequest(entry.id, entry.route, service, buf[:n]); err2 != nil {
 					c.log.Debug("send UDP frame failed", "service", service, "client", addr, "err", err2)
@@ -77,21 +82,28 @@ func (c *Client) resolveUDPSession(service string, pc *net.UDPConn, addr netip.A
 	}
 	c.udpMu.RUnlock()
 
+	primary, err := c.manager.TryActiveSession()
 	if entry != nil {
-		if sess := entry.sess; sess != nil && sess.IsAlive() {
-			return entry, sess
+		if cur := entry.sess; cur != nil && cur.IsAlive() {
+			if err != nil || primary == cur {
+				return entry, cur
+			}
+			newRemote := c.manager.RawRemoteForSession(primary)
+			if entry.rawRemote == "" || newRemote != entry.rawRemote {
+				return entry, cur
+			}
 		}
 	}
-	sess, err := c.manager.TryActiveSession()
 	if err != nil {
 		return nil, nil
 	}
 	if entry == nil {
 		entry = c.getOrCreateUDPEntry(service, pc, addr)
 	}
-	entry.sess = sess
+	entry.sess = primary
+	entry.rawRemote = c.manager.RawRemoteForSession(primary)
 	entry.route.Generation++
-	return entry, sess
+	return entry, primary
 }
 
 func (c *Client) getOrCreateUDPEntry(service string, pc *net.UDPConn, addr netip.AddrPort) *clientUDPEntry {
